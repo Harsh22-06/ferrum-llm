@@ -1,0 +1,7 @@
+/target
+/models
+*.gguf
+*.part
+Ferrum.app/
+.DS_Store
+**/.DS_Store
