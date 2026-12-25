@@ -1,0 +1,325 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+static void copy_err(char *buf, size_t cap, const char *msg) {
+    if (!buf || cap == 0) {
+        return;
+    }
+    if (!msg) {
+        buf[0] = '\0';
+        return;
+    }
+    snprintf(buf, cap, "%s", msg);
+}
+
+@interface FerrumMetalContext : NSObject
+@property(nonatomic, strong) id<MTLDevice> device;
+@property(nonatomic, strong) id<MTLCommandQueue> queue;
+@property(nonatomic, strong) id<MTLLibrary> library;
+@property(nonatomic, strong) id<MTLLibrary> librarySafe;
+@end
+
+@implementation FerrumMetalContext
+@end
+
+@interface FerrumMetalCmd : NSObject
+@property(nonatomic, strong) id<MTLCommandBuffer> commandBuffer;
+@property(nonatomic, strong) id<MTLComputeCommandEncoder> encoder;
+@end
+
+@implementation FerrumMetalCmd
+@end
+
+void *ferrum_metal_create(const char *msl_source, char *err_buf, size_t err_cap) {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) {
+            copy_err(err_buf, err_cap, "no Metal GPU device available");
+            return NULL;
+        }
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        if (!queue) {
+            copy_err(err_buf, err_cap, "failed to create Metal command queue");
+            return NULL;
+        }
+
+        NSString *src = [NSString stringWithUTF8String:msl_source ? msl_source : ""];
+        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+        // Fast math removes ~20-26% safe-math penalty on Apple M5; kernels use -FLT_MAX sentinels.
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeFast;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+        }
+
+        NSError *err = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&err];
+        if (!lib) {
+            copy_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "MSL compile failed");
+            return NULL;
+        }
+
+        // Safe IEEE-754 library guarantees exact 0-ULP batch invariance for decode/verify matmuls.
+        MTLCompileOptions *safeOpts = [[MTLCompileOptions alloc] init];
+        if (@available(macOS 15.0, *)) {
+            safeOpts.mathMode = MTLMathModeSafe;
+            safeOpts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            safeOpts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
+        id<MTLLibrary> libSafe = [device newLibraryWithSource:src options:safeOpts error:&err];
+        if (!libSafe) {
+            copy_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "MSL safe compile failed");
+            return NULL;
+        }
+
+        FerrumMetalContext *ctx = [[FerrumMetalContext alloc] init];
+        ctx.device = device;
+        ctx.queue = queue;
+        ctx.library = lib;
+        ctx.librarySafe = libSafe;
+        return (void *)CFBridgingRetain(ctx);
+    }
+}
+
+void ferrum_metal_destroy(void *ctx_ptr) {
+    if (!ctx_ptr) {
+        return;
+    }
+    @autoreleasepool {
+        (void)CFBridgingRelease(ctx_ptr);
+    }
+}
+
+void ferrum_metal_device_name(void *ctx_ptr, char *out, size_t cap) {
+    if (!ctx_ptr || !out || cap == 0) {
+        return;
+    }
+    @autoreleasepool {
+        FerrumMetalContext *ctx = (__bridge FerrumMetalContext *)ctx_ptr;
+        const char *name = ctx.device.name.UTF8String;
+        copy_err(out, cap, name ? name : "Apple GPU");
+    }
+}
+
+uint64_t ferrum_metal_max_buffer_length(void *ctx_ptr) {
+    if (!ctx_ptr) {
+        return 0;
+    }
+    @autoreleasepool {
+        FerrumMetalContext *ctx = (__bridge FerrumMetalContext *)ctx_ptr;
+        return (uint64_t)ctx.device.maxBufferLength;
+    }
+}
+
+void *ferrum_metal_buffer_alloc(void *ctx_ptr, size_t size_bytes) {
+    if (!ctx_ptr) {
+        return NULL;
+    }
+    @autoreleasepool {
+        FerrumMetalContext *ctx = (__bridge FerrumMetalContext *)ctx_ptr;
+        size_t alloc_len = size_bytes > 0 ? size_bytes : 16;
+        id<MTLBuffer> buf = [ctx.device newBufferWithLength:alloc_len
+                                                    options:MTLResourceStorageModeShared];
+        if (!buf) {
+            return NULL;
+        }
+        return (void *)CFBridgingRetain(buf);
+    }
+}
+
+void *ferrum_metal_buffer_wrap_nocopy(void *ctx_ptr, void *ptr, size_t len) {
+    if (!ctx_ptr || !ptr || len == 0) {
+        return NULL;
+    }
+    @autoreleasepool {
+        FerrumMetalContext *ctx = (__bridge FerrumMetalContext *)ctx_ptr;
+        uint64_t max_len = (uint64_t)ctx.device.maxBufferLength;
+        if ((uint64_t)len > max_len) {
+            return NULL;
+        }
+        size_t page_size = (size_t)getpagesize();
+        size_t aligned = (len + page_size - 1) & ~(page_size - 1);
+        id<MTLBuffer> buf = nil;
+        if ((((uintptr_t)ptr) % page_size) == 0 && (uint64_t)aligned <= max_len) {
+            buf = [ctx.device newBufferWithBytesNoCopy:ptr
+                                                length:aligned
+                                               options:MTLResourceStorageModeShared
+                                           deallocator:nil];
+        }
+        if (!buf) {
+            buf = [ctx.device newBufferWithBytes:ptr
+                                          length:len
+                                         options:MTLResourceStorageModeShared];
+        }
+        if (!buf) {
+            return NULL;
+        }
+        return (void *)CFBridgingRetain(buf);
+    }
+}
+
+void *ferrum_metal_buffer_contents(void *buf_ptr) {
+    if (!buf_ptr) {
+        return NULL;
+    }
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buf_ptr;
+    return buf.contents;
+}
+
+void ferrum_metal_buffer_free(void *buf_ptr) {
+    if (!buf_ptr) {
+        return;
+    }
+    @autoreleasepool {
+        (void)CFBridgingRelease(buf_ptr);
+    }
+}
+
+static void *compile_pipeline_from(id<MTLLibrary> lib, id<MTLDevice> device, const char *fn_name, char *err_buf, size_t err_cap) {
+    NSString *name = [NSString stringWithUTF8String:fn_name];
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    if (!fn) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Metal kernel function '%s' not found", fn_name);
+        copy_err(err_buf, err_cap, msg);
+        return NULL;
+    }
+    NSError *err = nil;
+    id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) {
+        copy_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "pipeline build failed");
+        return NULL;
+    }
+    return (void *)CFBridgingRetain(pso);
+}
+
+void *ferrum_metal_pipeline_get(void *ctx_ptr, const char *fn_name, char *err_buf, size_t err_cap) {
+    if (!ctx_ptr || !fn_name) {
+        copy_err(err_buf, err_cap, "invalid pipeline args");
+        return NULL;
+    }
+    @autoreleasepool {
+        FerrumMetalContext *ctx = (__bridge FerrumMetalContext *)ctx_ptr;
+        return compile_pipeline_from(ctx.library, ctx.device, fn_name, err_buf, err_cap);
+    }
+}
+
+void *ferrum_metal_pipeline_get_safe(void *ctx_ptr, const char *fn_name, char *err_buf, size_t err_cap) {
+    if (!ctx_ptr || !fn_name) {
+        copy_err(err_buf, err_cap, "invalid pipeline args");
+        return NULL;
+    }
+    @autoreleasepool {
+        FerrumMetalContext *ctx = (__bridge FerrumMetalContext *)ctx_ptr;
+        return compile_pipeline_from(ctx.librarySafe, ctx.device, fn_name, err_buf, err_cap);
+    }
+}
+
+void ferrum_metal_pipeline_free(void *pso_ptr) {
+    if (!pso_ptr) {
+        return;
+    }
+    @autoreleasepool {
+        (void)CFBridgingRelease(pso_ptr);
+    }
+}
+
+void *ferrum_metal_begin_cmd(void *ctx_ptr) {
+    if (!ctx_ptr) {
+        return NULL;
+    }
+    @autoreleasepool {
+        FerrumMetalContext *ctx = (__bridge FerrumMetalContext *)ctx_ptr;
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        if (!cb) {
+            return NULL;
+        }
+        id<MTLComputeCommandEncoder> enc =
+            [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (!enc) {
+            return NULL;
+        }
+        FerrumMetalCmd *cmd = [[FerrumMetalCmd alloc] init];
+        cmd.commandBuffer = cb;
+        cmd.encoder = enc;
+        return (void *)CFBridgingRetain(cmd);
+    }
+}
+
+void ferrum_metal_barrier(void *cmd_ptr) {
+    if (!cmd_ptr) {
+        return;
+    }
+    @autoreleasepool {
+        FerrumMetalCmd *cmd = (__bridge FerrumMetalCmd *)cmd_ptr;
+        [cmd.encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+}
+
+void ferrum_metal_dispatch(
+    void *cmd_ptr,
+    void *pso_ptr,
+    void *const *bufs,
+    const size_t *offsets,
+    uint32_t num_bufs,
+    const void *params,
+    size_t params_len,
+    uint32_t params_idx,
+    uint32_t gx,
+    uint32_t gy,
+    uint32_t gz,
+    uint32_t tx,
+    uint32_t ty,
+    uint32_t tz
+) {
+    if (!cmd_ptr || !pso_ptr) {
+        return;
+    }
+    @autoreleasepool {
+        FerrumMetalCmd *cmd = (__bridge FerrumMetalCmd *)cmd_ptr;
+        id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)pso_ptr;
+        id<MTLComputeCommandEncoder> enc = cmd.encoder;
+        [enc setComputePipelineState:pso];
+        for (uint32_t i = 0; i < num_bufs; i++) {
+            id<MTLBuffer> buf = (__bridge id<MTLBuffer>)bufs[i];
+            [enc setBuffer:buf offset:(NSUInteger)offsets[i] atIndex:(NSUInteger)i];
+        }
+        if (params && params_len > 0) {
+            [enc setBytes:params length:(NSUInteger)params_len atIndex:(NSUInteger)params_idx];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
+            threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+    }
+}
+
+int ferrum_metal_commit_and_wait(void *cmd_ptr, char *err_buf, size_t err_cap) {
+    if (!cmd_ptr) {
+        copy_err(err_buf, err_cap, "null Metal command buffer");
+        return -1;
+    }
+    @autoreleasepool {
+        FerrumMetalCmd *cmd = (FerrumMetalCmd *)CFBridgingRelease(cmd_ptr);
+        [cmd.encoder endEncoding];
+        [cmd.commandBuffer commit];
+        [cmd.commandBuffer waitUntilCompleted];
+        if (cmd.commandBuffer.status == MTLCommandBufferStatusError) {
+            NSError *err = cmd.commandBuffer.error;
+            copy_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "Metal execution error");
+            return -1;
+        }
+        return 0;
+    }
+}
