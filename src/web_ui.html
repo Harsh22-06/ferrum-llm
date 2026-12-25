@@ -1,0 +1,840 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Ferrum</title>
+<style>
+  :root {
+    --bg: #0b0d12;
+    --panel: #101319;
+    --panel-2: #151922;
+    --border: rgba(255, 255, 255, 0.08);
+    --text: #eceff5;
+    --muted: #848da0;
+    --green: #34d399;
+    --cyan: #22d3ee;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 14px; line-height: 1.5; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+
+  header {
+    display: flex; align-items: center; gap: 10px; height: 50px; padding: 0 18px;
+    background: var(--panel); border-bottom: 1px solid var(--border); flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 13.5px; letter-spacing: -0.01em; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
+  .dot.cpu { background: var(--amber); }
+  .meta-pill { font-family: var(--mono); font-size: 10.5px; color: var(--muted); padding: 2.5px 8px; border-radius: 999px; background: rgba(255,255,255,0.06); border: 1px solid var(--border); }
+  .spacer { flex: 1; }
+
+  button {
+    cursor: pointer; font-family: var(--sans); font-size: 12px; font-weight: 500;
+    border-radius: 7px; border: 1px solid var(--border); background: transparent;
+    color: var(--text); padding: 5px 10px; transition: background .12s ease, border-color .12s ease;
+  }
+  button:hover:not(:disabled) { background: rgba(255,255,255,0.06); border-color: rgba(255,255,255,0.14); }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  button.active { background: rgba(255,255,255,0.09); border-color: rgba(255,255,255,0.16); }
+  button.send { background: #fff; color: #0b0d12; border-color: #fff; font-weight: 600; }
+  button.send:hover:not(:disabled) { background: #e5e7eb; }
+  button.stop { background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+
+  .workspace { flex: 1; display: flex; min-height: 0; position: relative; }
+  main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
+
+  #messages { flex: 1; overflow-y: auto; padding: 24px 24px 12px; display: flex; flex-direction: column; gap: 18px; }
+  .empty {
+    margin: auto; display: flex; flex-direction: column; align-items: center; gap: 10px;
+    color: var(--muted); text-align: center;
+  }
+  .mono-mark {
+    width: 52px; height: 52px; border-radius: 14px; display: block;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+  }
+  .empty-name { font-size: 14px; font-weight: 500; color: rgba(255,255,255,0.84); }
+  .empty-dev { font-family: var(--mono); font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+
+  .msg { max-width: 760px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 6px; }
+  .msg.user { align-items: flex-end; }
+  .msg.user .body {
+    background: rgba(255,255,255,0.08); border: 1px solid var(--border);
+    padding: 10px 14px; border-radius: 12px; max-width: 85%; white-space: pre-wrap; word-break: break-word;
+  }
+  .msg.assistant .body {
+    white-space: normal; word-break: break-word; color: rgba(255,255,255,0.92); line-height: 1.55;
+  }
+  .msg.assistant .body.trace-mode { white-space: pre-wrap; }
+  .msg.assistant .body p { margin: 0 0 8px; }
+  .msg.assistant .body p:last-child { margin-bottom: 0; }
+  .msg.assistant .body h1, .msg.assistant .body h2, .msg.assistant .body h3, .msg.assistant .body h4 {
+    margin: 12px 0 6px; font-weight: 600; color: rgba(255,255,255,0.97); line-height: 1.3;
+  }
+  .msg.assistant .body h1 { font-size: 17.5px; font-weight: 700; }
+  .msg.assistant .body h2 { font-size: 15.5px; }
+  .msg.assistant .body h3 { font-size: 14px; }
+  .msg.assistant .body h4 { font-size: 13px; color: rgba(255,255,255,0.93); }
+  .msg.assistant .body ul, .msg.assistant .body ol { margin: 4px 0 10px; padding-left: 20px; }
+  .msg.assistant .body li { margin: 3px 0; }
+  .msg.assistant .body blockquote {
+    margin: 8px 0; padding: 6px 12px; border-left: 3px solid rgba(255,255,255,0.28);
+    background: rgba(255,255,255,0.035); border-radius: 0 6px 6px 0; color: rgba(255,255,255,0.78);
+  }
+  .msg.assistant .body hr { border: none; border-top: 1px solid rgba(255,255,255,0.12); margin: 10px 0; }
+  .msg.assistant .body strong { font-weight: 600; color: rgba(255,255,255,0.98); }
+  .msg.assistant .body em { font-style: italic; }
+  .msg.assistant .body del { opacity: 0.65; }
+  .msg.assistant .body .tbl-wrap { overflow-x: auto; margin: 10px 0; border: 1px solid var(--border); border-radius: 8px; }
+  .msg.assistant .body table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .msg.assistant .body th, .msg.assistant .body td { padding: 7px 12px; border-bottom: 1px solid var(--border); text-align: left; }
+  .msg.assistant .body th { background: rgba(255,255,255,0.06); font-weight: 600; font-size: 12px; }
+  .msg.assistant .body tr:last-child td { border-bottom: none; }
+  .msg.assistant .body tr:nth-child(even) td { background: rgba(255,255,255,0.02); }
+  .think-box {
+    margin: 8px 0; padding: 6px 10px; border-radius: 8px;
+    background: rgba(255,255,255,0.03); border: 1px solid var(--border); font-size: 12px;
+  }
+  .think-box summary { cursor: pointer; color: var(--muted); font-weight: 500; }
+  .think-box .think-body {
+    margin-top: 6px; padding-left: 10px; border-left: 2px solid rgba(255,255,255,0.14);
+    color: rgba(255,255,255,0.58); white-space: pre-wrap;
+  }
+  .msg-foot { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .code-wrap { margin: 10px 0; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); background: #07090d; }
+  .code-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 5px 10px; background: rgba(255,255,255,0.04); border-bottom: 1px solid var(--border);
+    font-family: var(--mono); font-size: 10.5px; color: var(--muted);
+  }
+  .code-head button { padding: 2px 7px; font-size: 10px; }
+  .code-wrap pre { margin: 0; padding: 11px 12px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.45; white-space: pre; }
+  code.inline { font-family: var(--mono); font-size: 12px; padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,0.09); color: #FDE077; }
+
+  .trace-on .tok-draft { color: #6ee7b7; border-bottom: 1.5px solid rgba(52,211,153,0.55); }
+  .trace-on .tok-bonus { color: #67e8f9; border-bottom: 1.5px solid rgba(34,211,238,0.55); }
+
+  .composer { padding: 10px 24px 18px; flex-shrink: 0; }
+  .composer-inner { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+  .attachments { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 6px;
+    font-family: var(--mono); font-size: 10.5px; background: rgba(255,255,255,0.06); border: 1px solid var(--border); color: var(--text);
+  }
+  .chip button { padding: 0 2px; border: none; color: var(--muted); }
+  .input-box {
+    display: flex; align-items: flex-end; gap: 8px; padding: 8px 10px;
+    background: rgba(255,255,255,0.045); border: 1px solid var(--border); border-radius: 13px;
+  }
+  .input-box:focus-within { border-color: rgba(255,255,255,0.2); }
+  textarea {
+    flex: 1; min-height: 24px; max-height: 180px; resize: none;
+    background: transparent; color: var(--text); border: none; outline: none;
+    font-family: var(--sans); font-size: 13.5px; line-height: 1.45; padding: 4px 2px;
+  }
+  .drop-overlay {
+    position: absolute; inset: 12px; border-radius: 12px; background: rgba(0,0,0,0.65);
+    border: 2px dashed rgba(255,255,255,0.28); display: none; place-items: center;
+    font-size: 14px; font-weight: 500; z-index: 20;
+  }
+  .drop-overlay.active { display: grid; }
+
+  /* Collapsible Analytics Sidebar */
+  aside {
+    width: 276px; flex-shrink: 0; background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+    transition: width .18s ease, opacity .15s ease;
+  }
+  aside.collapsed { width: 0; border-left: none; opacity: 0; pointer-events: none; }
+  .aside-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 11px 14px; border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 600;
+  }
+  .aside-head button { padding: 2px 6px; border: none; color: var(--muted); }
+  .aside-body { padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
+  .sec-label { font-size: 10px; font-weight: 600; letter-spacing: 0.08em; color: var(--muted); text-transform: uppercase; margin-bottom: 6px; display: flex; justify-content: space-between; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .tile { background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 8px; padding: 8px 9px; }
+  .tile .k { font-size: 10px; color: var(--muted); }
+  .tile .v { font-family: var(--mono); font-size: 14.5px; font-weight: 600; margin-top: 2px; }
+  .tile .v.green { color: var(--green); }
+  .tile .v.cyan { color: var(--cyan); }
+  .tile .v.amber { color: #fb923c; }
+  .bar { height: 3px; border-radius: 999px; background: rgba(255,255,255,0.08); overflow: hidden; margin-top: 6px; }
+  .bar > div { height: 100%; width: 0%; background: var(--green); transition: width .2s ease; }
+  svg.spark { width: 100%; height: 60px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 8px; display: block; }
+  .race-box { margin-top: 8px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; display: none; }
+  .race-box.show { display: block; }
+  .row { display: flex; justify-content: space-between; font-size: 11px; padding: 2px 0; }
+  .row span:last-child { font-family: var(--mono); font-weight: 600; }
+  .runtime-box { background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .runtime-box .dev { display: flex; align-items: center; gap: 6px; color: rgba(255,255,255,0.84); margin-bottom: 8px; }
+
+  /* Settings Popover */
+  .popover {
+    position: fixed; top: 54px; right: 16px; width: 280px; z-index: 40;
+    background: #141821; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px;
+    padding: 14px; box-shadow: 0 18px 40px rgba(0,0,0,0.55); display: none;
+  }
+  .popover.open { display: flex; flex-direction: column; gap: 12px; }
+  .ctrl label { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+  .ctrl label span { font-family: var(--mono); color: var(--text); }
+  .ctrl input[type="range"] { width: 100%; accent-color: #fff; }
+  .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; background: rgba(255,255,255,0.04); padding: 3px; border-radius: 7px; border: 1px solid var(--border); }
+  .seg button { border: none; padding: 4px 6px; font-size: 11.5px; color: var(--muted); }
+  .seg button.active { background: rgba(255,255,255,0.12); color: var(--text); }
+  .popover textarea {
+    width: 100%; height: 58px; resize: none; background: rgba(0,0,0,0.3);
+    border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; font-size: 11.5px; color: var(--text);
+  }
+  .toggle { display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="statusDot" class="dot"></span>
+    <span id="modelName">Ferrum</span>
+  </div>
+  <span id="archPill" class="meta-pill">—</span>
+  <div class="spacer"></div>
+  <button id="resetBtn" title="Reset KV cache">Reset</button>
+  <button id="settingsBtn" title="Settings">Settings</button>
+  <button id="analyticsBtn" class="active" title="Toggle Analytics">Analytics</button>
+</header>
+
+<div id="settingsPopover" class="popover">
+  <div class="ctrl">
+    <label>Mode</label>
+    <div class="seg">
+      <button id="modeSpec" class="active" type="button">Speculative</button>
+      <button id="modeVanilla" type="button">Vanilla</button>
+    </div>
+  </div>
+  <label class="toggle">
+    <span>Highlight SAM drafts</span>
+    <input id="traceToggle" type="checkbox" />
+  </label>
+  <div class="ctrl">
+    <label>Temperature <span id="tempVal">0.00</span></label>
+    <input id="tempSlider" type="range" min="0" max="1.5" step="0.05" value="0" />
+  </div>
+  <div class="ctrl">
+    <label>Max Tokens <span id="maxTokVal">512</span></label>
+    <input id="maxTokSlider" type="range" min="64" max="2048" step="64" value="512" />
+  </div>
+  <div class="ctrl">
+    <label>Draft Cap <span id="draftVal">7</span></label>
+    <input id="draftSlider" type="range" min="1" max="16" value="7" />
+  </div>
+  <div class="ctrl">
+    <label>Top-K <span id="topKVal">40</span></label>
+    <input id="topKSlider" type="range" min="0" max="100" value="40" />
+  </div>
+  <div class="ctrl">
+    <label>Top-P <span id="topPVal">0.90</span></label>
+    <input id="topPSlider" type="range" min="0.1" max="1.0" step="0.05" value="0.9" />
+  </div>
+  <div class="ctrl">
+    <label>System Prompt <button id="resetSysBtn" type="button" style="border:none;padding:0;font-size:10.5px;color:var(--muted)">Reset</button></label>
+    <textarea id="sysInput">You are a helpful, concise assistant.</textarea>
+  </div>
+</div>
+
+<div class="workspace">
+  <main id="dropZone">
+    <div id="dropOverlay" class="drop-overlay">Drop text or code files</div>
+    <div id="messages">
+      <div id="emptyState" class="empty">
+        <svg class="mono-mark" viewBox="0 0 100 100" aria-label="Fe">
+          <defs>
+            <linearGradient id="fe-tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FDE077"/><stop offset="100%" stop-color="#FCD45C"/></linearGradient>
+          </defs>
+          <rect width="100" height="100" rx="22" fill="url(#fe-tile)"/>
+          <rect x="0.8" y="0.8" width="98.4" height="98.4" rx="21.2" fill="none" stroke="rgba(255,255,255,0.32)" stroke-width="1.6"/>
+          <text x="50" y="67" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="50" font-weight="800" letter-spacing="-1.8" fill="#0F172A">Fe</text>
+        </svg>
+        <div id="emptyModel" class="empty-name">Ferrum</div>
+        <div class="empty-dev"><span id="emptyDot" class="dot"></span><span id="emptyDevice">Connecting…</span></div>
+      </div>
+    </div>
+
+    <div class="composer">
+      <div class="composer-inner">
+        <div id="attachments" class="attachments"></div>
+        <div class="input-box">
+          <button id="attachBtn" title="Attach file" style="border:none;padding:4px 6px;color:var(--muted)">+</button>
+          <input id="fileInput" type="file" multiple hidden />
+          <textarea id="promptInput" rows="1" placeholder="Message"></textarea>
+          <button id="stopBtn" class="stop" style="display:none">Stop</button>
+          <button id="sendBtn" class="send">Send</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <aside id="analyticsSidebar">
+    <div class="aside-head">
+      <span>Analytics</span>
+      <button id="closeAnalyticsBtn" title="Hide">×</button>
+    </div>
+    <div class="aside-body">
+      <div>
+        <div class="sec-label">Throughput</div>
+        <div class="grid">
+          <div class="tile"><div class="k">Decode</div><div id="sDecode" class="v amber">—</div></div>
+          <div class="tile"><div class="k">Prefill</div><div id="sPrefill" class="v">—</div></div>
+        </div>
+      </div>
+
+      <div>
+        <div class="sec-label">Speculation</div>
+        <div class="grid">
+          <div class="tile"><div class="k">Accept Rate</div><div id="sAccept" class="v green">—</div></div>
+          <div class="tile"><div class="k">Tok / Step</div><div id="sTps" class="v cyan">—</div></div>
+          <div class="tile"><div class="k">Passes Saved</div><div id="sSaved" class="v">—</div></div>
+          <div class="tile"><div class="k">Prefix Cache</div><div id="sCache" class="v">—</div></div>
+        </div>
+        <div class="bar"><div id="acceptBar"></div></div>
+      </div>
+
+      <div>
+        <div class="sec-label"><span>Step Cadence</span><span id="sparkMeta" style="font-family:var(--mono);font-weight:400"></span></div>
+        <svg class="spark" viewBox="0 0 248 60" preserveAspectRatio="none">
+          <line x1="0" y1="54" x2="248" y2="54" stroke="rgba(255,255,255,0.08)" stroke-width="1" />
+          <polygon id="sparkArea" fill="rgba(34,211,238,0.14)" points="" />
+          <polyline id="sparkLine" fill="none" stroke="#22d3ee" stroke-width="1.75" points="" />
+        </svg>
+      </div>
+
+      <div>
+        <div class="sec-label">Benchmark</div>
+        <button id="raceBtn" style="width:100%;text-align:left">Compare Vanilla vs. Spec</button>
+        <div id="raceBox" class="race-box">
+          <div class="row"><span style="color:var(--muted)">Vanilla</span><span id="rVanilla">—</span></div>
+          <div class="row"><span style="color:var(--muted)">Spec (SAM)</span><span id="rSpec" style="color:var(--green)">—</span></div>
+          <div class="row"><span style="color:var(--muted)">Speedup</span><span id="rSpeedup" style="color:var(--cyan)">—</span></div>
+          <div class="row"><span style="color:var(--muted)">Parity</span><span id="rParity">—</span></div>
+        </div>
+      </div>
+
+      <div>
+        <div class="sec-label">Runtime</div>
+        <div class="runtime-box">
+          <div class="dev"><span id="rtDot" class="dot"></span><span id="rtDevice">—</span></div>
+          <div class="row"><span>Context</span><span id="ctxText">0 / 0</span></div>
+          <div class="bar" style="margin-bottom:8px"><div id="ctxFill" style="background:rgba(255,255,255,0.55)"></div></div>
+          <div id="rtMeta">—</div>
+        </div>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const messagesEl = $('messages');
+  const promptInput = $('promptInput');
+  const sendBtn = $('sendBtn');
+  const stopBtn = $('stopBtn');
+  const raceBtn = $('raceBtn');
+  const sidebar = $('analyticsSidebar');
+  const settingsPopover = $('settingsPopover');
+
+  let conversation = [];
+  let attachedFiles = [];
+  let abortCtrl = null;
+  let sparkHistory = [];
+  let mode = 'spec';
+  let sysCustomized = false;
+  let lastHealth = null;
+
+  function defaultSysPrompt(h) {
+    const m = ((h && h.model) || '').toLowerCase();
+    const a = ((h && h.arch) || '').toLowerCase();
+    if (m.includes('qwen') || a.includes('qwen')) return 'You are Qwen, a helpful and concise assistant.';
+    if (m.includes('llama') || a.includes('llama')) return 'You are Llama, a helpful and concise assistant.';
+    return 'You are a helpful, concise assistant.';
+  }
+
+  const bindSlider = (id, lblId, fmt = (v) => v) => {
+    $(id).addEventListener('input', () => { $(lblId).textContent = fmt($(id).value); });
+  };
+  bindSlider('tempSlider', 'tempVal', (v) => Number(v).toFixed(2));
+  bindSlider('maxTokSlider', 'maxTokVal');
+  bindSlider('draftSlider', 'draftVal');
+  bindSlider('topKSlider', 'topKVal');
+  bindSlider('topPSlider', 'topPVal', (v) => Number(v).toFixed(2));
+
+  $('sysInput').addEventListener('input', () => { sysCustomized = true; });
+  $('resetSysBtn').onclick = () => {
+    sysCustomized = false;
+    $('sysInput').value = defaultSysPrompt(lastHealth);
+  };
+
+  $('modeSpec').onclick = () => { mode = 'spec'; $('modeSpec').classList.add('active'); $('modeVanilla').classList.remove('active'); };
+  $('modeVanilla').onclick = () => { mode = 'vanilla'; $('modeVanilla').classList.add('active'); $('modeSpec').classList.remove('active'); };
+  $('traceToggle').addEventListener('change', () => {
+    const on = $('traceToggle').checked;
+    messagesEl.classList.toggle('trace-on', on);
+    messagesEl.querySelectorAll('.msg.assistant .body').forEach((body) => {
+      if (!body.dataset.raw) return;
+      body.classList.toggle('trace-mode', on);
+      if (on && body._spansHtml) body.innerHTML = body._spansHtml;
+      else renderMarkdownInto(body, body.dataset.raw);
+    });
+  });
+
+  $('analyticsBtn').onclick = () => {
+    const collapsed = sidebar.classList.toggle('collapsed');
+    $('analyticsBtn').classList.toggle('active', !collapsed);
+  };
+  $('closeAnalyticsBtn').onclick = () => {
+    sidebar.classList.add('collapsed');
+    $('analyticsBtn').classList.remove('active');
+  };
+  $('settingsBtn').onclick = (e) => {
+    e.stopPropagation();
+    settingsPopover.classList.toggle('open');
+    $('settingsBtn').classList.toggle('active', settingsPopover.classList.contains('open'));
+  };
+  document.addEventListener('click', (e) => {
+    if (!settingsPopover.contains(e.target) && e.target !== $('settingsBtn')) {
+      settingsPopover.classList.remove('open');
+      $('settingsBtn').classList.remove('active');
+    }
+  });
+
+  async function refreshHealth() {
+    try {
+      const h = await (await fetch('/health')).json();
+      lastHealth = h;
+      $('modelName').textContent = h.model || 'Ferrum';
+      $('emptyModel').textContent = h.model || 'Ferrum';
+      $('archPill').textContent = h.arch || '—';
+      $('emptyDevice').textContent = h.device || 'Ready';
+      $('rtDevice').textContent = h.device || 'Ready';
+      ['statusDot', 'emptyDot', 'rtDot'].forEach((id) => {
+        $(id).className = 'dot' + (h.is_metal ? '' : ' cpu');
+      });
+      const maxCtx = h.max_ctx || 4096;
+      const used = h.kv_used || 0;
+      $('ctxText').textContent = `${used} / ${maxCtx}`;
+      $('ctxFill').style.width = `${Math.min(100, (used / maxCtx) * 100)}%`;
+      $('rtMeta').textContent = `${h.n_layers}L · ${h.hidden_dim}d · ${h.sam_states} SAM`;
+      if (!sysCustomized) $('sysInput').value = defaultSysPrompt(h);
+      if (h.default_max_draft && !$('draftSlider').dataset.touched) {
+        $('draftSlider').value = h.default_max_draft;
+        $('draftVal').textContent = h.default_max_draft;
+      }
+    } catch (_) {}
+  }
+  $('draftSlider').addEventListener('input', () => { $('draftSlider').dataset.touched = '1'; });
+
+  function updateSparkline() {
+    const line = $('sparkLine'), area = $('sparkArea');
+    if (!sparkHistory.length) {
+      line.setAttribute('points', ''); area.setAttribute('points', ''); $('sparkMeta').textContent = ''; return;
+    }
+    const maxVal = Math.max(2, ...sparkHistory);
+    const n = sparkHistory.length;
+    const pts = sparkHistory.map((v, i) => `${(n === 1 ? 124 : (i / (n - 1)) * 244 + 2).toFixed(1)},${(54 - (v / maxVal) * 46).toFixed(1)}`);
+    line.setAttribute('points', pts.join(' '));
+    area.setAttribute('points', `${n === 1 ? 124 : 2},54 ${pts.join(' ')} ${n === 1 ? 124 : 246},54`);
+    $('sparkMeta').textContent = `avg ${(sparkHistory.reduce((a, b) => a + b, 0) / n).toFixed(2)}`;
+  }
+
+  function applyTelemetry(t) {
+    if (!t) return;
+    $('sDecode').textContent = `${Number(t.decode_tok_per_sec || 0).toFixed(1)}`;
+    $('sPrefill').textContent = `${Number(t.prefill_tok_per_sec || 0).toFixed(0)}`;
+    const pct = Number(t.acceptance_rate_pct || 0);
+    $('sAccept').textContent = `${pct.toFixed(1)}%`;
+    $('acceptBar').style.width = `${Math.min(100, Math.max(0, pct))}%`;
+    $('sTps').textContent = `${Number(t.mean_tokens_per_step || 0).toFixed(2)}`;
+    $('sSaved').textContent = `${Math.max(0, (t.generated_tokens || 0) - (t.total_forward_passes || 0))}`;
+    $('sCache').textContent = `${t.prefix_cache_hit || 0}`;
+  }
+
+  function renderAttachments() {
+    const el = $('attachments'); el.innerHTML = '';
+    attachedFiles.forEach((f, idx) => {
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      chip.textContent = `${f.name} `;
+      const x = document.createElement('button');
+      x.textContent = '×';
+      x.onclick = () => { attachedFiles.splice(idx, 1); renderAttachments(); };
+      chip.appendChild(x); el.appendChild(chip);
+    });
+  }
+
+  async function addFiles(list) {
+    for (const file of list) {
+      if (file.size > 512 * 1024) continue;
+      attachedFiles.push({ name: file.name, content: await file.text() });
+    }
+    renderAttachments();
+  }
+  $('attachBtn').onclick = () => $('fileInput').click();
+  $('fileInput').onchange = (e) => { addFiles(e.target.files); e.target.value = ''; };
+  const dropZone = $('dropZone'), dropOverlay = $('dropOverlay');
+  dropZone.addEventListener('dragover', (e) => { e.preventDefault(); dropOverlay.classList.add('active'); });
+  dropZone.addEventListener('dragleave', (e) => { if (e.target === dropOverlay) dropOverlay.classList.remove('active'); });
+  dropZone.addEventListener('drop', (e) => {
+    e.preventDefault(); dropOverlay.classList.remove('active');
+    if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
+  });
+
+  function escHtml(s) {
+    return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+  function renderInlineMd(s) {
+    let h = escHtml(s);
+    const codes = [];
+    h = h.replace(/`([^`\n]+)`/g, (_, c) => {
+      codes.push(`<code class="inline">${c}</code>`);
+      return `\u0000${codes.length - 1}\u0000`;
+    });
+    h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    h = h.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+    h = h.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
+    h = h.replace(/\u0000(\d+)\u0000/g, (_, idx) => codes[Number(idx)]);
+    return h;
+  }
+  function isSepRow(line) {
+    const t = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+    const cells = t.split('|').map((c) => c.trim());
+    return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+  }
+  function splitCells(line) {
+    return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+  }
+  function cellAligns(sepLine) {
+    return splitCells(sepLine).map((c) => {
+      const l = c.startsWith(':'), r = c.endsWith(':');
+      return l && r ? 'center' : (r ? 'right' : 'left');
+    });
+  }
+  function appendProseBlock(container, text) {
+    const lines = text.split('\n');
+    let i = 0;
+    while (i < lines.length) {
+      const rawLine = lines[i];
+      const trimmed = rawLine.trim();
+      if (!trimmed) { i++; continue; }
+      if (/^([-*_])(\s*\1){2,}$/.test(trimmed)) {
+        container.appendChild(document.createElement('hr')); i++; continue;
+      }
+      const hm = trimmed.match(/^(#{1,4})\s+(.*)$/);
+      if (hm) {
+        const el = document.createElement(`h${hm[1].length}`);
+        el.innerHTML = renderInlineMd(hm[2]); container.appendChild(el); i++; continue;
+      }
+      if (trimmed.includes('|') && i + 1 < lines.length && isSepRow(lines[i + 1])) {
+        const headers = splitCells(trimmed);
+        const aligns = cellAligns(lines[i + 1]);
+        const wrap = document.createElement('div'); wrap.className = 'tbl-wrap';
+        const tbl = document.createElement('table');
+        const thead = document.createElement('thead'); const htr = document.createElement('tr');
+        headers.forEach((hd, ci) => {
+          const th = document.createElement('th');
+          th.style.textAlign = aligns[ci] || 'left';
+          th.innerHTML = renderInlineMd(hd); htr.appendChild(th);
+        });
+        thead.appendChild(htr); tbl.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        i += 2;
+        while (i < lines.length && lines[i].trim().includes('|')) {
+          const tr = document.createElement('tr');
+          const cells = splitCells(lines[i]);
+          headers.forEach((_, ci) => {
+            const td = document.createElement('td');
+            td.style.textAlign = aligns[ci] || 'left';
+            td.innerHTML = renderInlineMd(cells[ci] || ''); tr.appendChild(td);
+          });
+          tbody.appendChild(tr); i++;
+        }
+        tbl.appendChild(tbody); wrap.appendChild(tbl); container.appendChild(wrap); continue;
+      }
+      if (trimmed.startsWith('>')) {
+        const qLines = [];
+        while (i < lines.length && lines[i].trim().startsWith('>')) {
+          qLines.push(lines[i].trim().replace(/^>\s?/, '')); i++;
+        }
+        const bq = document.createElement('blockquote');
+        bq.innerHTML = qLines.map(renderInlineMd).join('<br>');
+        container.appendChild(bq); continue;
+      }
+      if (/^[-*+]\s+/.test(trimmed)) {
+        const ul = document.createElement('ul');
+        while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+          const li = document.createElement('li');
+          li.innerHTML = renderInlineMd(lines[i].trim().replace(/^[-*+]\s+/, ''));
+          ul.appendChild(li); i++;
+        }
+        container.appendChild(ul); continue;
+      }
+      if (/^\d{1,3}\.\s+/.test(trimmed)) {
+        const ol = document.createElement('ol');
+        while (i < lines.length && /^\d{1,3}\.\s+/.test(lines[i].trim())) {
+          const li = document.createElement('li');
+          li.innerHTML = renderInlineMd(lines[i].trim().replace(/^\d{1,3}\.\s+/, ''));
+          ol.appendChild(li); i++;
+        }
+        container.appendChild(ol); continue;
+      }
+      const pLines = [];
+      while (
+        i < lines.length && lines[i].trim() &&
+        !/^(#{1,4}\s+|[-*+]\s+|\d{1,3}\.\s+|>)/.test(lines[i].trim()) &&
+        !/^([-*_])(\s*\1){2,}$/.test(lines[i].trim()) &&
+        !(lines[i].includes('|') && i + 1 < lines.length && isSepRow(lines[i + 1]))
+      ) {
+        pLines.push(lines[i]); i++;
+      }
+      const p = document.createElement('p');
+      p.innerHTML = pLines.map(renderInlineMd).join('<br>');
+      container.appendChild(p);
+    }
+  }
+  function appendCodeAware(container, raw) {
+    const parts = raw.split(/```/);
+    for (let i = 0; i < parts.length; i++) {
+      if (i % 2 === 1) {
+        const nl = parts[i].indexOf('\n');
+        const lang = nl >= 0 ? parts[i].slice(0, nl).trim() : (parts[i].trim().length <= 24 && !parts[i].includes(' ') ? parts[i].trim() : '');
+        let code = nl >= 0 ? parts[i].slice(nl + 1) : (lang ? '' : parts[i]);
+        if (code.endsWith('\n')) code = code.slice(0, -1);
+        const wrap = document.createElement('div'); wrap.className = 'code-wrap';
+        const head = document.createElement('div'); head.className = 'code-head';
+        const lineCnt = code ? code.split('\n').length : 0;
+        head.innerHTML = `<span>${escHtml(lang || 'code')} · ${lineCnt} ${lineCnt === 1 ? 'line' : 'lines'}</span>`;
+        const copy = document.createElement('button'); copy.textContent = 'Copy';
+        copy.onclick = () => { navigator.clipboard.writeText(code); copy.textContent = 'Copied'; setTimeout(() => copy.textContent = 'Copy', 1200); };
+        head.appendChild(copy);
+        const pre = document.createElement('pre'); pre.textContent = code;
+        wrap.append(head, pre); container.appendChild(wrap);
+      } else if (parts[i]) {
+        appendProseBlock(container, parts[i]);
+      }
+    }
+  }
+  function renderMarkdownInto(container, raw) {
+    container.innerHTML = '';
+    let pos = 0;
+    while (pos < raw.length) {
+      const open = raw.indexOf('<think>', pos);
+      if (open < 0) { appendCodeAware(container, raw.slice(pos)); break; }
+      if (open > pos) appendCodeAware(container, raw.slice(pos, open));
+      const close = raw.indexOf('</think>', open + 7);
+      const det = document.createElement('details'); det.className = 'think-box';
+      const sum = document.createElement('summary');
+      const body = document.createElement('div'); body.className = 'think-body';
+      if (close < 0) {
+        det.open = true; sum.textContent = 'Thinking…';
+        body.textContent = raw.slice(open + 7).trim();
+        det.append(sum, body); container.appendChild(det); break;
+      } else {
+        sum.textContent = 'Thought process';
+        body.textContent = raw.slice(open + 7, close).trim();
+        if (body.textContent) { det.append(sum, body); container.appendChild(det); }
+        pos = close + 8;
+      }
+    }
+  }
+
+  function addMessage(role, text) {
+    const empty = $('emptyState'); if (empty) empty.remove();
+    const wrap = document.createElement('div'); wrap.className = `msg ${role}`;
+    const body = document.createElement('div'); body.className = 'body';
+    const foot = document.createElement('div'); foot.className = 'msg-foot';
+    if (role === 'user') body.textContent = text;
+    else if (text) renderMarkdownInto(body, text);
+    wrap.append(body, foot); messagesEl.appendChild(wrap);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    return { body, foot };
+  }
+
+  function setBusy(busy) {
+    sendBtn.style.display = busy ? 'none' : 'inline-block';
+    stopBtn.style.display = busy ? 'inline-block' : 'none';
+    raceBtn.disabled = busy;
+    $('resetBtn').disabled = busy;
+  }
+
+  function composeUserText() {
+    const parts = attachedFiles.map((f) => {
+      const ext = f.name.includes('.') ? f.name.split('.').pop() : '';
+      return `File \`${f.name}\`:\n\`\`\`${ext}\n${f.content}\n\`\`\``;
+    });
+    const p = promptInput.value.trim();
+    if (p) parts.push(p);
+    return parts.join('\n\n');
+  }
+
+  async function sendChat() {
+    const userText = composeUserText();
+    if (!userText) return;
+    attachedFiles = []; renderAttachments();
+    promptInput.value = ''; promptInput.style.height = 'auto';
+
+    addMessage('user', userText);
+    conversation.push({ role: 'user', content: userText });
+
+    const assistant = addMessage('assistant', '');
+    const sys = $('sysInput').value.trim();
+    const messages = sys ? [{ role: 'system', content: sys }, ...conversation] : [...conversation];
+
+    sparkHistory = []; updateSparkline();
+    setBusy(true); abortCtrl = new AbortController();
+    let rawAcc = '';
+    let spanBuf = document.createElement('div');
+    try {
+      const resp = await fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: abortCtrl.signal,
+        body: JSON.stringify({
+          messages,
+          stream: true,
+          ferrum_trace: true,
+          mode,
+          max_draft_len: Number($('draftSlider').value),
+          max_tokens: Number($('maxTokSlider').value),
+          temperature: Number($('tempSlider').value),
+          top_k: Number($('topKSlider').value),
+          top_p: Number($('topPSlider').value),
+        }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '', lastStep = -1;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const frame = buf.slice(0, idx); buf = buf.slice(idx + 2);
+          for (const line of frame.split('\n')) {
+            if (!line.startsWith('data: ')) continue;
+            const payload = line.slice(6).trim();
+            if (payload === '[DONE]') continue;
+            const obj = JSON.parse(payload);
+            const delta = obj.choices?.[0]?.delta?.content;
+            if (delta) {
+              rawAcc += delta;
+              const f = obj.ferrum;
+              const span = document.createElement('span');
+              span.textContent = delta;
+              if (f && f.origin === 'draft_accepted') span.className = 'tok-draft';
+              else if (f && f.origin === 'bonus') span.className = 'tok-bonus';
+              spanBuf.appendChild(span);
+              assistant.body.dataset.raw = rawAcc;
+              assistant.body._spansHtml = spanBuf.innerHTML;
+              if ($('traceToggle').checked) {
+                assistant.body.classList.add('trace-mode');
+                assistant.body.appendChild(span.cloneNode(true));
+              } else {
+                assistant.body.classList.remove('trace-mode');
+                renderMarkdownInto(assistant.body, rawAcc);
+              }
+              if (f && f.step > 0 && f.step !== lastStep) {
+                sparkHistory.push(f.step_emitted || 1);
+                if (sparkHistory.length > 64) sparkHistory.shift();
+                updateSparkline(); lastStep = f.step;
+              }
+              messagesEl.scrollTop = messagesEl.scrollHeight;
+            }
+            if (obj.ferrum_telemetry) {
+              applyTelemetry(obj.ferrum_telemetry);
+              assistant.foot.textContent =
+                `${obj.ferrum_telemetry.decode_tok_per_sec.toFixed(1)} tok/s · ` +
+                `${obj.ferrum_telemetry.acceptance_rate_pct.toFixed(0)}% accept · ` +
+                `${obj.ferrum_telemetry.mean_tokens_per_step.toFixed(2)} tok/step`;
+            }
+          }
+        }
+      }
+      assistant.body.dataset.raw = rawAcc;
+      assistant.body._spansHtml = spanBuf.innerHTML;
+      if (!$('traceToggle').checked && rawAcc) {
+        assistant.body.classList.remove('trace-mode');
+        renderMarkdownInto(assistant.body, rawAcc);
+      }
+      conversation.push({ role: 'assistant', content: rawAcc });
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        assistant.foot.textContent = 'stopped';
+        if (rawAcc) conversation.push({ role: 'assistant', content: rawAcc });
+      } else {
+        assistant.body.textContent = err.message;
+      }
+    } finally {
+      abortCtrl = null; setBusy(false); refreshHealth();
+    }
+  }
+
+  raceBtn.onclick = async () => {
+    const prompt = composeUserText();
+    setBusy(true); raceBtn.textContent = 'Running…';
+    try {
+      const resp = await fetch('/api/benchmark', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt,
+          system: $('sysInput').value.trim(),
+          max_tokens: Math.min(256, Number($('maxTokSlider').value)),
+          max_draft_len: Number($('draftSlider').value),
+        }),
+      });
+      const r = await resp.json();
+      if (r.error) throw new Error(r.error.message || 'benchmark failed');
+      $('raceBox').classList.add('show');
+      $('rVanilla').textContent = `${r.vanilla.decode_tok_per_sec.toFixed(1)} tok/s`;
+      $('rSpec').textContent = `${r.spec.decode_tok_per_sec.toFixed(1)} tok/s`;
+      $('rSpeedup').textContent = `${r.speedup.toFixed(2)}x`;
+      $('rParity').textContent = r.lossless ? 'Lossless' : 'Mismatch';
+      $('rParity').style.color = r.lossless ? 'var(--green)' : 'var(--red)';
+      applyTelemetry(r.spec);
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      raceBtn.textContent = 'Compare Vanilla vs. Spec'; setBusy(false); refreshHealth();
+    }
+  };
+
+  sendBtn.onclick = sendChat;
+  stopBtn.onclick = () => { if (abortCtrl) abortCtrl.abort(); };
+  $('resetBtn').onclick = async () => {
+    await fetch('/api/reset', { method: 'POST' });
+    conversation = []; sparkHistory = []; updateSparkline();
+    messagesEl.innerHTML = '';
+    const empty = document.createElement('div');
+    empty.id = 'emptyState'; empty.className = 'empty';
+    empty.innerHTML = `<svg class="mono-mark" viewBox="0 0 100 100" aria-label="Fe"><defs><linearGradient id="fe-tile2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FDE077"/><stop offset="100%" stop-color="#FCD45C"/></linearGradient></defs><rect width="100" height="100" rx="22" fill="url(#fe-tile2)"/><rect x="0.8" y="0.8" width="98.4" height="98.4" rx="21.2" fill="none" stroke="rgba(255,255,255,0.32)" stroke-width="1.6"/><text x="50" y="67" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="50" font-weight="800" letter-spacing="-1.8" fill="#0F172A">Fe</text></svg><div id="emptyModel" class="empty-name">${escHtml((lastHealth && lastHealth.model) || 'Ferrum')}</div><div class="empty-dev"><span id="emptyDot" class="dot${lastHealth && !lastHealth.is_metal ? ' cpu' : ''}"></span><span id="emptyDevice">${escHtml((lastHealth && lastHealth.device) || 'Ready')}</span></div>`;
+    messagesEl.appendChild(empty);
+    refreshHealth();
+  };
+  promptInput.addEventListener('input', () => {
+    promptInput.style.height = 'auto';
+    promptInput.style.height = Math.min(180, promptInput.scrollHeight) + 'px';
+  });
+  promptInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
+  });
+
+  refreshHealth();
+})();
+</script>
+</body>
+</html>
