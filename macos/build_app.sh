@@ -122,7 +122,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleVersion</key>
   <string>${BUILD_NUM}</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>0.2.0</string>
   <key>CFBundleExecutable</key>
   <string>Ferrum</string>
   <key>CFBundlePackageType</key>

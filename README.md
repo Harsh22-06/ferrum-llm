@@ -19,12 +19,12 @@ Runs Qwen2/2.5/3 and Llama-3 GGUF models on **Apple Metal GPU** and **ARMv8.2 `S
 
 ### Prebuilt Release (`macOS 14+`, `arm64`)
 Download from [**Releases**](https://github.com/Harsh22-06/ferrum-llm/releases/latest):
-- **`Ferrum-v0.1.0-arm64.zip`** — native macOS app (`Ferrum.app`) with bundled engine.
-- **`ferrum-llm-v0.1.0-aarch64-apple-darwin.tar.gz`** — standalone CLI + server binary.
+- **`Ferrum-v0.2.0-arm64.zip`** — native macOS app (`Ferrum.app`) with bundled engine.
+- **`ferrum-llm-v0.2.0-aarch64-apple-darwin.tar.gz`** — standalone CLI + server binary.
 
 ```bash
 # First launch for ad-hoc signed Ferrum.app (clears quarantine flag)
-unzip Ferrum-v0.1.0-arm64.zip && xattr -cr Ferrum.app && open Ferrum.app
+unzip Ferrum-v0.2.0-arm64.zip && xattr -cr Ferrum.app && open Ferrum.app
 ```
 
 ### Build from Source
