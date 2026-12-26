@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -23,6 +24,8 @@ static void copy_err(char *buf, size_t cap, const char *msg) {
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
 @property(nonatomic, strong) id<MTLLibrary> library;
 @property(nonatomic, strong) id<MTLLibrary> librarySafe;
+@property(nonatomic, strong) id<MTLLibrary> libraryM4;
+@property(nonatomic, assign) BOOL hasTensor;
 @end
 
 @implementation FerrumMetalContext
@@ -31,6 +34,7 @@ static void copy_err(char *buf, size_t cap, const char *msg) {
 @interface FerrumMetalCmd : NSObject
 @property(nonatomic, strong) id<MTLCommandBuffer> commandBuffer;
 @property(nonatomic, strong) id<MTLComputeCommandEncoder> encoder;
+@property(nonatomic, assign) void *lastPso;
 @end
 
 @implementation FerrumMetalCmd
@@ -228,6 +232,60 @@ void *ferrum_metal_pipeline_get_safe(void *ctx_ptr, const char *fn_name, char *e
     }
 }
 
+int ferrum_metal_init_m4(void *ctx_ptr, const char *msl_m4_source) {
+    if (!ctx_ptr || !msl_m4_source) {
+        return 0;
+    }
+    const char *disable = getenv("FERRUM_METAL_TENSOR_DISABLE");
+    if (disable && disable[0] == '1') {
+        return 0;
+    }
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            FerrumMetalContext *ctx = (__bridge FerrumMetalContext *)ctx_ptr;
+            // Numeric values avoid requiring macOS 26 SDK enum symbols on older CI toolchains:
+            // MTLGPUFamilyMetal4 = 5002, MTLGPUFamilyApple10 = 1010, MTLLanguageVersion4_0 = 4<<16.
+            if (![ctx.device supportsFamily:(MTLGPUFamily)5002] ||
+                ![ctx.device supportsFamily:(MTLGPUFamily)1010]) {
+                return 0;
+            }
+            NSString *src = [NSString stringWithUTF8String:msl_m4_source];
+            MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+            opts.languageVersion = (MTLLanguageVersion)((4 << 16) + 0);
+            opts.mathMode = MTLMathModeFast;
+            NSError *err = nil;
+            id<MTLLibrary> lib = [ctx.device newLibraryWithSource:src options:opts error:&err];
+            if (!lib) {
+                fprintf(
+                    stderr,
+                    "[ferrum-metal] Metal 4 tensor library compile failed (falling back to Metal 3): %s\n",
+                    err ? err.localizedDescription.UTF8String : "unknown error"
+                );
+                return 0;
+            }
+            ctx.libraryM4 = lib;
+            ctx.hasTensor = YES;
+            return 1;
+        }
+        return 0;
+    }
+}
+
+void *ferrum_metal_pipeline_get_m4(void *ctx_ptr, const char *fn_name, char *err_buf, size_t err_cap) {
+    if (!ctx_ptr || !fn_name) {
+        copy_err(err_buf, err_cap, "invalid pipeline args");
+        return NULL;
+    }
+    @autoreleasepool {
+        FerrumMetalContext *ctx = (__bridge FerrumMetalContext *)ctx_ptr;
+        if (!ctx.hasTensor || !ctx.libraryM4) {
+            copy_err(err_buf, err_cap, "Metal 4 tensor library unavailable");
+            return NULL;
+        }
+        return compile_pipeline_from(ctx.libraryM4, ctx.device, fn_name, err_buf, err_cap);
+    }
+}
+
 void ferrum_metal_pipeline_free(void *pso_ptr) {
     if (!pso_ptr) {
         return;
@@ -255,6 +313,7 @@ void *ferrum_metal_begin_cmd(void *ctx_ptr) {
         FerrumMetalCmd *cmd = [[FerrumMetalCmd alloc] init];
         cmd.commandBuffer = cb;
         cmd.encoder = enc;
+        cmd.lastPso = NULL;
         return (void *)CFBridgingRetain(cmd);
     }
 }
@@ -263,10 +322,8 @@ void ferrum_metal_barrier(void *cmd_ptr) {
     if (!cmd_ptr) {
         return;
     }
-    @autoreleasepool {
-        FerrumMetalCmd *cmd = (__bridge FerrumMetalCmd *)cmd_ptr;
-        [cmd.encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    }
+    FerrumMetalCmd *cmd = (__bridge FerrumMetalCmd *)cmd_ptr;
+    [cmd.encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 void ferrum_metal_dispatch(
@@ -288,21 +345,32 @@ void ferrum_metal_dispatch(
     if (!cmd_ptr || !pso_ptr) {
         return;
     }
-    @autoreleasepool {
-        FerrumMetalCmd *cmd = (__bridge FerrumMetalCmd *)cmd_ptr;
+    FerrumMetalCmd *cmd = (__bridge FerrumMetalCmd *)cmd_ptr;
+    id<MTLComputeCommandEncoder> enc = cmd.encoder;
+    if (pso_ptr != cmd.lastPso) {
         id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)pso_ptr;
-        id<MTLComputeCommandEncoder> enc = cmd.encoder;
         [enc setComputePipelineState:pso];
+        cmd.lastPso = pso_ptr;
+    }
+    if (num_bufs > 0 && num_bufs <= 8) {
+        id<MTLBuffer> __unsafe_unretained mtlBufs[8];
+        NSUInteger nsOffsets[8];
+        for (uint32_t i = 0; i < num_bufs; i++) {
+            mtlBufs[i] = (__bridge id<MTLBuffer>)bufs[i];
+            nsOffsets[i] = (NSUInteger)offsets[i];
+        }
+        [enc setBuffers:mtlBufs offsets:nsOffsets withRange:NSMakeRange(0, num_bufs)];
+    } else {
         for (uint32_t i = 0; i < num_bufs; i++) {
             id<MTLBuffer> buf = (__bridge id<MTLBuffer>)bufs[i];
             [enc setBuffer:buf offset:(NSUInteger)offsets[i] atIndex:(NSUInteger)i];
         }
-        if (params && params_len > 0) {
-            [enc setBytes:params length:(NSUInteger)params_len atIndex:(NSUInteger)params_idx];
-        }
-        [enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
-            threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
     }
+    if (params && params_len > 0) {
+        [enc setBytes:params length:(NSUInteger)params_len atIndex:(NSUInteger)params_idx];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
+        threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
 }
 
 int ferrum_metal_commit_and_wait(void *cmd_ptr, char *err_buf, size_t err_cap) {

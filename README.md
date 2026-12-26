@@ -8,8 +8,8 @@ A scratch quantized Transformer inference engine in **Rust** for **Apple Silicon
 Runs Qwen2/2.5/3 and Llama-3 GGUF models on **Apple Metal GPU** and **ARMv8.2 `SDOT` CPU**, paired with a **Suffix Automaton speculative decoder** and a native **SwiftUI macOS app**.
 
 ### At a Glance
-- **Metal GPU v2 (`88–91%` of `llama.cpp`):** Custom MSL kernels hit **104.4 GB/s** effective bandwidth on `Qwen2.5-Coder-3B Q4_K_M` (`49.58` vs `55.82 tok/s`), with `simdgroup_matrix` prefill GEMMs and fused QK-Norm+RoPE/SwiGLU.
-- **Model-free speculative decoding:** Blumer's online Suffix Automaton (`O(1)` amortized) + `O(1)` KV rollback + **0-ULP batch invariance** across all 9 GGML dtypes — peaking at **1.14–1.30×** vanilla `llama.cpp` on structured tasks.
+- **Metal GPU v4 (`90–97%` decode, `94–111%` prefill of `llama.cpp`):** Custom MSL decode kernels hit **110.0 GB/s** effective bandwidth on `Qwen2.5-Coder-3B Q4_K_M` (`52.25` vs `55.82 tok/s`). Metal 4 `mpp::tensor_ops::matmul2d` GEMMs + `fa_tensor` FlashAttention (with automatic Metal 3 `simdgroup_matrix` fallback on M1–M4) **beat `llama.cpp` prefill on 3 of 4 models** (`1,401` vs `1,279 tok/s` on 3B `pp512`, `6,852` vs `6,571` on 0.6B `pp256`, `3,821` vs `3,448` on 1B `pp512`).
+- **Model-free speculative decoding:** Blumer's online Suffix Automaton (`O(1)` amortized) + `O(1)` KV rollback + **0-ULP batch invariance** across all 9 GGML dtypes — peaking at **1.27–1.42×** vanilla `llama.cpp` on structured tasks.
 - **Native macOS app (`Ferrum.app`):** Zero-package SwiftUI client with a Hugging Face GGUF Model Hub (`⌘D`), live Markdown + Qwen3 `<think>` blocks, optional SAM draft highlighting, and a collapsible Analytics sidebar (`⌘⌥I`).
 - **CLI + OpenAI API:** Pipe files/stdin, run `--verify`/`--benchmark`, or launch an OpenAI-compatible HTTP/SSE server with an embedded Web Studio UI.
 
@@ -40,23 +40,25 @@ open Ferrum.app
 
 Measured against **`llama.cpp 1.2.0`** (`ggml 1.3.0`, `-ngl 99 -fa 1 -r 3` on Metal) on the exact same `.gguf` files (Apple M5: 4 P-cores + 6 E-cores, 8 GPU cores, Metal 4).
 
-### Metal GPU Vanilla Decode (`tg256`) & Prefill (`pp~227` vs `pp256`)
+### Metal GPU Vanilla Decode (`tg256`) & Prefill (`pp256` / `pp512`)
 
-| Model | `ferrum` Decode | `llama.cpp` Decode | % | Eff. BW | `ferrum` Prefill | `v1 → v2` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen2.5-0.5B Q4_0` | **220.15 tok/s** | 251.33 tok/s | **87.6%** | 94.4 GB/s | **1,847 tok/s** | 3.50× |
-| `Qwen3-0.6B Q8_0` | **137.58 tok/s** | 156.97 tok/s | **87.6%** | 88.0 GB/s | **1,503 tok/s** | 3.26× |
-| `Llama-3.2-1B Q4_K_M` | **119.13 tok/s** | 130.72 tok/s | **91.1%** | 96.2 GB/s | **781 tok/s** | 3.94× |
-| `Qwen2.5-Coder-3B Q4_K_M` | **49.58 tok/s** | 55.82 tok/s | **88.8%** | **104.4 GB/s** | **305 tok/s** | 4.70× |
+| Model | `ferrum` Decode | `llama.cpp` Decode | % | Eff. BW | `ferrum` `pp256` | `llama.cpp` `pp256` | % | `ferrum` `pp512` | `llama.cpp` `pp512` | % |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen2.5-0.5B Q4_0` | **228.24 tok/s** | 251.33 tok/s | **90.8%** | 97.9 GB/s | **7,922–8,565** | 8,341 | **95–103%** | **8,407** | 8,923 | **94.2%** |
+| `Qwen3-0.6B Q8_0` | **141.96 tok/s** | 156.97 tok/s | **90.4%** | 90.8 GB/s | **6,852** | 6,571 | **104.3%** | **6,777** | 6,469 | **104.8%** |
+| `Llama-3.2-1B Q4_K_M` | **126.78 tok/s** | 130.72 tok/s | **97.0%** | 102.4 GB/s | **3,802** | 3,831 | **99.2%** | **3,821** | 3,448 | **110.8%** |
+| `Qwen2.5-Coder-3B Q4_K_M` | **52.25 tok/s** | 55.82 tok/s | **93.6%** | **110.0 GB/s** | **1,391** | 1,267 | **109.8%** | **1,401** | 1,279 | **109.5%** |
+
+*Set `FERRUM_METAL_TENSOR_DISABLE=1` to force the Metal 3 `simdgroup_matrix` fallback path used on M1–M4 Macs.*
 
 ### SAM Speculative Decode (`--benchmark -n 256 --max-draft-len 7`, All `PASS` Lossless)
 
 | Model | Vanilla Avg | **Spec Avg** | **Spec Peak** | Peak vs `llama.cpp` Vanilla | Accept Rate | Tok/Step |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen2.5-0.5B Q4_0` | 208.63 tok/s | **270.93 tok/s** | **293.00 tok/s** | **1.17×** | 76.66% | 3.98 |
-| `Qwen3-0.6B Q8_0` | 132.03 tok/s | 125.89 tok/s | 130.84 tok/s | 0.83× | 23.37% | 1.26 |
-| `Llama-3.2-1B Q4_K_M` | 117.99 tok/s | **148.30 tok/s** | **169.82 tok/s** | **1.30×** | 71.08% | 3.64 |
-| `Qwen2.5-Coder-3B Q4_K_M` | 49.36 tok/s | **51.88 tok/s** | **63.87 tok/s** | **1.14×** | 61.87% | 3.28 |
+| `Qwen2.5-0.5B Q4_0` | 217.77 tok/s | **285.93 tok/s** | **309.24–320.04 tok/s** | **1.23–1.27×** | 76.66% | 3.98 |
+| `Qwen3-0.6B Q8_0` | 138.34 tok/s | 131.26 tok/s | 136.72 tok/s | 0.87× | 23.37% | 1.26 |
+| `Llama-3.2-1B Q4_K_M` | 120.91 tok/s | **154.62 tok/s** | **178.03 tok/s** | **1.36×** | 71.08% | 3.64 |
+| `Qwen2.5-Coder-3B Q4_K_M` | 49.42 tok/s | **56.59–58.60 tok/s** | **70.64–74.09 tok/s** | **1.27–1.33×** | 61.87% | 3.28 |
 
 *`Qwen3-0.6B` shows lower acceptance on short 256-token benchmarks because it spends initial tokens in free-form `<think>` reasoning with minimal verbatim repetition.*
 
@@ -94,7 +96,7 @@ Measured against **`llama.cpp 1.2.0`** (`ggml 1.3.0`, `-ngl 99 -fa 1 -r 3` on Me
 ```mermaid
 flowchart LR
     GGUF["GGUF v2/v3 (mmap2)"] --> Parser["gguf.rs + tokenizer.rs"]
-    Parser --> GPU["metal.rs + kernels.metal\n(Metal v2: Fast GEMM + Safe/Precise Decode)"]
+    Parser --> GPU["metal.rs + kernels.metal + kernels_m4.metal\n(Metal 4 Tensor GEMM/FA + 0-ULP Decode)"]
     Parser --> CPU["model.rs + quant.rs\n(ARMv8.2 SDOT + f16 KV)"]
     SAM["sam.rs\n(O(1) recency draft)"] --> Engine["engine.rs\n(Verify + Bonus + O(1) Rollback)"]
     GPU --> Engine
@@ -105,7 +107,7 @@ flowchart LR
 ```
 
 - **9 GGML dtypes in MSL & CPU:** `F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`.
-- **Dual-library Metal compilation:** `MTLMathModeFast` for `simdgroup_matrix` prefill GEMMs, attention, RoPE, norms, and SwiGLU; `MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise` for exact 0-ULP decode and speculative verification.
+- **Dual-library Metal 3 + runtime Metal 4 compilation:** `MTLMathModeFast` for prefill GEMMs, attention, RoPE, norms, and SwiGLU; `MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise` for exact 0-ULP decode and speculative verification. On Apple M5+ (`MTLGPUFamilyMetal4` / `Apple10`), `kernels_m4.metal` compiles at runtime with `MTLLanguageVersion4_0` to run `mpp::tensor_ops::matmul2d` prefill GEMMs (`half × half → float`), `fa_tensor` FlashAttention (`BQ=32, BC=32`), and zero-cast fused FP16 norms/SwiGLU — automatically falling back to Metal 3 `simdgroup_matrix` + tiled FlashAttention on M1–M4 Macs.
 - **Zero-copy weights & concurrent dispatch:** Page-aligned `newBufferWithBytesNoCopy` over `memmap2`, `MTLDispatchTypeConcurrent` command encoder with explicit buffer memory barriers.
 - **No external runtime stack:** Zero `tokio`, `serde`, `regex`, or Swift packages — the HTTP/1.1 + SSE server, JSON parser, and embedded Web Studio UI are written from scratch.
 

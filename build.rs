@@ -5,6 +5,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=src/metal_bridge.m");
     println!("cargo:rerun-if-changed=src/kernels.metal");
+    println!("cargo:rerun-if-changed=src/kernels_m4.metal");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "macos" {
