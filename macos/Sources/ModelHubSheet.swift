@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -94,6 +95,431 @@ struct HFFileEntry: Identifiable, Decodable {
     }
 }
 
+private final class DownloadRunner: NSObject, URLSessionDataDelegate, URLSessionDownloadDelegate {
+    private enum Mode {
+        case probing
+        case parallelRange
+        case singleStream
+    }
+
+    private struct ChunkState {
+        let start: Int64
+        let end: Int64
+        var offset: Int64
+    }
+
+    private static let numConnections = 6
+    private static let minParallelBytes: Int64 = 8 * 1024 * 1024
+
+    private let sourceURL: URL
+    private let finalURL: URL
+    private let partURL: URL
+    private let onProgress: (Int64, Int64, Double) -> Void
+    private let onComplete: (String?) -> Void
+
+    private let lock = NSLock()
+    private let queue: OperationQueue
+    private var session: URLSession!
+
+    private var mode: Mode = .probing
+    private var probeTaskID: Int = -1
+    private var downloadTaskID: Int = -1
+    private var chunks: [Int: ChunkState] = [:]
+    private var expectedChunks: Int = 0
+    private var completedChunks: Int = 0
+
+    private var fd: Int32 = -1
+    private var totalBytes: Int64 = 0
+    private var bytesWritten: Int64 = 0
+    private var downloadMoved = false
+    private var cancelled = false
+    private var finished = false
+
+    private var lastReportTime: TimeInterval = 0
+    private var lastReportBytes: Int64 = 0
+    private var smoothedMBps: Double = 0
+
+    init(
+        url: URL,
+        finalURL: URL,
+        partURL: URL,
+        onProgress: @escaping (Int64, Int64, Double) -> Void,
+        onComplete: @escaping (String?) -> Void
+    ) {
+        self.sourceURL = url
+        self.finalURL = finalURL
+        self.partURL = partURL
+        self.onProgress = onProgress
+        self.onComplete = onComplete
+
+        let q = OperationQueue()
+        q.name = "dev.ferrum.llm.downloader"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInitiated
+        self.queue = q
+
+        super.init()
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 6 * 3600
+        cfg.waitsForConnectivity = true
+        self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: q)
+    }
+
+    func start() {
+        var req = URLRequest(url: sourceURL)
+        req.httpMethod = "GET"
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let task = session.dataTask(with: req)
+        lock.withLock {
+            probeTaskID = task.taskIdentifier
+        }
+        task.resume()
+    }
+
+    func cancel() {
+        let shouldFinish: Bool = lock.withLock {
+            if cancelled || finished { return false }
+            cancelled = true
+            finished = true
+            return true
+        }
+        guard shouldFinish else { return }
+        session.invalidateAndCancel()
+        queue.addOperation { [weak self] in
+            guard let self else { return }
+            self.cleanupFile(removePart: true)
+            self.onComplete(nil)
+        }
+    }
+
+    private func isStopped() -> Bool {
+        lock.withLock { cancelled || finished }
+    }
+
+    private func cleanupFile(removePart: Bool) {
+        if fd >= 0 {
+            Darwin.close(fd)
+            fd = -1
+        }
+        if removePart {
+            try? FileManager.default.removeItem(at: partURL)
+        }
+    }
+
+    private func fail(_ message: String) {
+        let shouldNotify: Bool = lock.withLock {
+            if finished { return false }
+            finished = true
+            return !cancelled
+        }
+        cleanupFile(removePart: true)
+        session.invalidateAndCancel()
+        if shouldNotify {
+            onComplete(message)
+        }
+    }
+
+    private func succeed() {
+        let shouldNotify: Bool = lock.withLock {
+            if finished || cancelled { return false }
+            finished = true
+            return true
+        }
+        session.finishTasksAndInvalidate()
+        if shouldNotify {
+            onComplete(nil)
+        }
+    }
+
+    private func reportProgress(bytes: Int64, total: Int64, force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if lastReportTime == 0 {
+            lastReportTime = now
+            lastReportBytes = bytes
+            return
+        }
+        let dt = now - lastReportTime
+        if !force && dt < 0.2 { return }
+        let deltaBytes = max(0, bytes - lastReportBytes)
+        let instantMBps = dt > 0 ? (Double(deltaBytes) / 1_048_576.0) / dt : 0
+        if smoothedMBps == 0 {
+            smoothedMBps = instantMBps
+        } else {
+            smoothedMBps = 0.35 * instantMBps + 0.65 * smoothedMBps
+        }
+        lastReportTime = now
+        lastReportBytes = bytes
+        onProgress(bytes, total, smoothedMBps)
+    }
+
+    private static func parseContentRangeTotal(_ header: String?) -> Int64? {
+        guard let header, let slash = header.lastIndex(of: "/") else { return nil }
+        let totalStr = header[header.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+        guard totalStr != "*", let value = Int64(totalStr), value > 0 else { return nil }
+        return value
+    }
+
+    private func startParallelRange(resolvedURL: URL, total: Int64) {
+        let opened = Darwin.open(partURL.path, O_CREAT | O_TRUNC | O_RDWR, 0o644)
+        guard opened >= 0 else {
+            fail("Cannot create temp file: \(String(cString: strerror(errno)))")
+            return
+        }
+        fd = opened
+        if ftruncate(fd, off_t(total)) != 0 {
+            fail("Cannot pre-allocate file: \(String(cString: strerror(errno)))")
+            return
+        }
+
+        mode = .parallelRange
+        totalBytes = total
+        bytesWritten = 0
+        completedChunks = 0
+        chunks.removeAll()
+        lastReportTime = ProcessInfo.processInfo.systemUptime
+        lastReportBytes = 0
+        smoothedMBps = 0
+        onProgress(0, total, 0)
+
+        let n = Self.numConnections
+        let chunkSize = total / Int64(n)
+        var tasks: [URLSessionDataTask] = []
+        tasks.reserveCapacity(n)
+
+        for i in 0..<n {
+            let start = Int64(i) * chunkSize
+            let end = (i == n - 1) ? (total - 1) : (start + chunkSize - 1)
+            var req = URLRequest(url: resolvedURL)
+            req.httpMethod = "GET"
+            req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            let task = session.dataTask(with: req)
+            chunks[task.taskIdentifier] = ChunkState(start: start, end: end, offset: start)
+            tasks.append(task)
+        }
+        expectedChunks = tasks.count
+        for task in tasks {
+            task.resume()
+        }
+    }
+
+    private func startSingleStream(resolvedURL: URL, expectedTotal: Int64) {
+        mode = .singleStream
+        totalBytes = expectedTotal
+        bytesWritten = 0
+        downloadMoved = false
+        lastReportTime = ProcessInfo.processInfo.systemUptime
+        lastReportBytes = 0
+        smoothedMBps = 0
+        onProgress(0, expectedTotal, 0)
+
+        var req = URLRequest(url: resolvedURL)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let task = session.downloadTask(with: req)
+        downloadTaskID = task.taskIdentifier
+        task.resume()
+    }
+
+    private func pwriteAll(data: Data, offset: Int64) -> Bool {
+        guard fd >= 0 else { return false }
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var remaining = raw.count
+            var cursor = 0
+            while remaining > 0 {
+                let written = Darwin.pwrite(fd, base.advanced(by: cursor), remaining, off_t(offset + Int64(cursor)))
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if written == 0 {
+                    return false
+                }
+                remaining -= written
+                cursor += written
+            }
+            return true
+        }
+    }
+
+    // MARK: - URLSessionDataDelegate
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if isStopped() {
+            completionHandler(.cancel)
+            return
+        }
+
+        let isProbe = lock.withLock { dataTask.taskIdentifier == probeTaskID }
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            fail("Invalid server response.")
+            return
+        }
+
+        if isProbe {
+            let resolvedURL = http.url ?? sourceURL
+            guard (200..<300).contains(http.statusCode) else {
+                completionHandler(.cancel)
+                fail("HTTP \(http.statusCode)")
+                return
+            }
+
+            let contentRange = http.value(forHTTPHeaderField: "Content-Range")
+            if http.statusCode == 206,
+               let total = Self.parseContentRangeTotal(contentRange),
+               total >= Self.minParallelBytes {
+                completionHandler(.cancel)
+                startParallelRange(resolvedURL: resolvedURL, total: total)
+            } else {
+                let expected = http.expectedContentLength > 0 ? http.expectedContentLength : 0
+                completionHandler(.cancel)
+                startSingleStream(resolvedURL: resolvedURL, expectedTotal: expected)
+            }
+            return
+        }
+
+        guard mode == .parallelRange else {
+            completionHandler(.cancel)
+            return
+        }
+
+        guard http.statusCode == 206 else {
+            completionHandler(.cancel)
+            fail("Server rejected range request (HTTP \(http.statusCode)).")
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if isStopped() || mode != .parallelRange { return }
+        guard var chunk = chunks[dataTask.taskIdentifier] else { return }
+
+        let count = Int64(data.count)
+        guard chunk.offset + count <= chunk.end + 1 else {
+            fail("Server returned more bytes than requested for range \(chunk.start)-\(chunk.end).")
+            return
+        }
+
+        guard pwriteAll(data: data, offset: chunk.offset) else {
+            fail("Disk write failed: \(String(cString: strerror(errno)))")
+            return
+        }
+
+        chunk.offset += count
+        chunks[dataTask.taskIdentifier] = chunk
+        bytesWritten += count
+        reportProgress(bytes: bytesWritten, total: totalBytes)
+    }
+
+    // MARK: - URLSessionDownloadDelegate
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        if isStopped() || mode != .singleStream { return }
+        let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : totalBytes
+        if expected > 0 { totalBytes = expected }
+        self.bytesWritten = totalBytesWritten
+        reportProgress(bytes: totalBytesWritten, total: totalBytes)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        if isStopped() || mode != .singleStream { return }
+        if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            fail("HTTP \(http.statusCode)")
+            return
+        }
+        do {
+            if FileManager.default.fileExists(atPath: finalURL.path) {
+                try FileManager.default.removeItem(at: finalURL)
+            }
+            try FileManager.default.moveItem(at: location, to: finalURL)
+            downloadMoved = true
+        } catch {
+            fail("Failed to save file: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - URLSessionTaskDelegate
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if isStopped() { return }
+
+        let isProbe = lock.withLock { task.taskIdentifier == probeTaskID }
+        if isProbe {
+            if mode == .probing, let error {
+                let nsErr = error as NSError
+                if !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
+                    fail(error.localizedDescription)
+                }
+            }
+            return
+        }
+
+        if mode == .singleStream {
+            if let error {
+                fail(error.localizedDescription)
+                return
+            }
+            if downloadMoved {
+                reportProgress(bytes: bytesWritten, total: max(totalBytes, bytesWritten), force: true)
+                succeed()
+            } else {
+                fail("Download ended without saving file.")
+            }
+            return
+        }
+
+        guard mode == .parallelRange else { return }
+        if let error {
+            fail(error.localizedDescription)
+            return
+        }
+        guard let chunk = chunks.removeValue(forKey: task.taskIdentifier) else { return }
+        guard chunk.offset == chunk.end + 1 else {
+            fail("Incomplete chunk \(chunk.start)-\(chunk.end) (received \(chunk.offset - chunk.start) bytes).")
+            return
+        }
+
+        completedChunks += 1
+        if completedChunks == expectedChunks {
+            cleanupFile(removePart: false)
+            do {
+                if FileManager.default.fileExists(atPath: finalURL.path) {
+                    try FileManager.default.removeItem(at: finalURL)
+                }
+                try FileManager.default.moveItem(at: partURL, to: finalURL)
+                reportProgress(bytes: bytesWritten, total: totalBytes, force: true)
+                succeed()
+            } catch {
+                fail("Failed to finalize file: \(error.localizedDescription)")
+            }
+        }
+    }
+}
+
 @MainActor
 final class ModelDownloader: ObservableObject {
     @Published var activeFilename: String?
@@ -103,7 +529,8 @@ final class ModelDownloader: ObservableObject {
     @Published var speedMBps: Double = 0
     @Published var errorMessage: String?
 
-    private var downloadTask: Task<Void, Never>?
+    private var runner: DownloadRunner?
+    private var activeToken: UUID?
 
     var isDownloading: Bool { activeFilename != nil }
 
@@ -115,6 +542,8 @@ final class ModelDownloader: ObservableObject {
         let finalURL = modelsDir.appendingPathComponent(cleanName)
         let partURL = modelsDir.appendingPathComponent("\(cleanName).part")
 
+        let token = UUID()
+        activeToken = token
         activeFilename = cleanName
         progress = 0
         bytesReceived = 0
@@ -122,73 +551,45 @@ final class ModelDownloader: ObservableObject {
         speedMBps = 0
         errorMessage = nil
 
-        downloadTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let (bytes, response) = try await URLSession.shared.bytes(from: url)
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                    throw URLError(.badServerResponse)
-                }
-                let expected = response.expectedContentLength > 0 ? response.expectedContentLength : 0
-                self.totalBytes = expected
-
-                FileManager.default.createFile(atPath: partURL.path, contents: nil)
-                let handle = try FileHandle(forWritingTo: partURL)
-                defer { try? handle.close() }
-
-                var buffer = Data()
-                buffer.reserveCapacity(1024 * 1024)
-                var received: Int64 = 0
-                let startTime = Date()
-                var lastUIUpdate = Date.distantPast
-
-                for try await byte in bytes {
-                    if Task.isCancelled {
-                        try? handle.close()
-                        try? FileManager.default.removeItem(at: partURL)
-                        self.resetState()
-                        return
+        let newRunner = DownloadRunner(
+            url: url,
+            finalURL: finalURL,
+            partURL: partURL,
+            onProgress: { [weak self] received, total, mbps in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeToken == token else { return }
+                    self.bytesReceived = received
+                    self.totalBytes = total
+                    if total > 0 {
+                        self.progress = min(1.0, Double(received) / Double(total))
                     }
-                    buffer.append(byte)
-                    if buffer.count >= 1024 * 1024 {
-                        try handle.write(contentsOf: buffer)
-                        received += Int64(buffer.count)
-                        buffer.removeAll(keepingCapacity: true)
-
-                        let now = Date()
-                        if now.timeIntervalSince(lastUIUpdate) > 0.15 {
-                            self.bytesReceived = received
-                            if expected > 0 { self.progress = Double(received) / Double(expected) }
-                            let elapsed = max(0.05, now.timeIntervalSince(startTime))
-                            self.speedMBps = (Double(received) / 1_048_576.0) / elapsed
-                            lastUIUpdate = now
-                        }
+                    self.speedMBps = mbps
+                }
+            },
+            onComplete: { [weak self] errorMsg in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeToken == token else { return }
+                    self.runner = nil
+                    self.activeToken = nil
+                    self.errorMessage = errorMsg
+                    self.resetState()
+                    if errorMsg == nil {
+                        onComplete()
                     }
                 }
-                if !buffer.isEmpty {
-                    try handle.write(contentsOf: buffer)
-                    received += Int64(buffer.count)
-                }
-                try handle.close()
-
-                if FileManager.default.fileExists(atPath: finalURL.path) {
-                    try FileManager.default.removeItem(at: finalURL)
-                }
-                try FileManager.default.moveItem(at: partURL, to: finalURL)
-
-                self.resetState()
-                onComplete()
-            } catch {
-                try? FileManager.default.removeItem(at: partURL)
-                self.errorMessage = Task.isCancelled ? nil : error.localizedDescription
-                self.resetState()
             }
-        }
+        )
+        runner = newRunner
+        newRunner.start()
     }
 
     func cancel() {
-        downloadTask?.cancel()
-        downloadTask = nil
+        let active = runner
+        runner = nil
+        activeToken = nil
+        active?.cancel()
+        errorMessage = nil
+        resetState()
     }
 
     private func resetState() {
