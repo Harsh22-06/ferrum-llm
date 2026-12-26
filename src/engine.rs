@@ -672,6 +672,10 @@ impl Engine {
 
                         let mut verify_input = Vec::with_capacity(cfg.max_draft_len + 1);
                         let mut accepted = Vec::with_capacity(cfg.max_draft_len + 1);
+                        let mut cooldown_steps: usize = 0;
+                        let mut recent_drafts: usize = 0;
+                        let mut recent_proposed: usize = 0;
+                        let mut recent_matched: usize = 0;
 
                         while generated.len() < cfg.max_new_tokens
                             && self.backend.kv_len() < self.backend.max_seq_len()
@@ -683,15 +687,22 @@ impl Engine {
                                 .min(remaining_tokens.saturating_sub(1))
                                 .min(remaining_kv.saturating_sub(1));
 
+                            let effective_min_match = if cooldown_steps > 0 {
+                                cfg.min_match_len.max(5)
+                            } else {
+                                cfg.min_match_len
+                            };
+
                             let proposal = if effective_cap > 0 {
                                 self.session_sam
-                                    .propose_adaptive_draft(cfg.min_match_len, effective_cap)
+                                    .propose_adaptive_draft(effective_min_match, effective_cap)
                             } else {
                                 None
                             };
 
                             match proposal {
                                 None => {
+                                    cooldown_steps = cooldown_steps.saturating_sub(1);
                                     let kv_pos = self.backend.kv_len();
                                     let next_tok = if greedy {
                                         self.backend
@@ -817,6 +828,21 @@ impl Engine {
                                     }
 
                                     draft_tokens_accepted += matched;
+
+                                    if cooldown_steps > 0 && matched >= 2 {
+                                        cooldown_steps = 0;
+                                    }
+                                    recent_drafts += 1;
+                                    recent_proposed += k;
+                                    recent_matched += matched;
+                                    if recent_drafts >= 4 {
+                                        if recent_matched * 100 < recent_proposed * 35 {
+                                            cooldown_steps = 12;
+                                        }
+                                        recent_drafts = 0;
+                                        recent_proposed = 0;
+                                        recent_matched = 0;
+                                    }
 
                                     // O(1) KV cache rollback to match exact accepted prefix.
                                     self.backend.kv_truncate(kv_checkpoint + accepted.len());

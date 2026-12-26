@@ -1309,6 +1309,136 @@ pub fn batched_matmul_swiglu(
     });
 }
 
+/// Fused GeGLU (tanh-approximated GELU) MLP gate+up projection used by Gemma 1/2/3:
+/// `out[b][r] = gelu_tanh(dot(w_gate[r], x[b])) * dot(w_up[r], x[b])`.
+pub fn batched_matmul_geglu(
+    w_gate: &QuantMatrix<'_>,
+    w_up: &QuantMatrix<'_>,
+    acts: &QuantizedActBatch,
+    raw_inputs: &[&[f32]],
+    out_geglu: &mut [&mut [f32]],
+) {
+    let batch = raw_inputs.len();
+    if batch == 0 || w_gate.rows == 0 {
+        return;
+    }
+    debug_assert_eq!(w_gate.rows, w_up.rows);
+    debug_assert_eq!(w_gate.cols, w_up.cols);
+    let rows = w_gate.rows;
+    let cols = w_gate.cols;
+
+    #[inline]
+    fn gelu_tanh(g: f32) -> f32 {
+        0.5 * g * (1.0 + (0.797_884_6_f32 * (g + 0.044_715 * g * g * g)).tanh())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    let (sdot_g, sdot_u) = (can_use_sdot(w_gate.dtype, cols), can_use_sdot(w_up.dtype, cols));
+    #[cfg(target_arch = "aarch64")]
+    let any_sdot = sdot_g || sdot_u;
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = acts;
+
+    let raw_ptrs = SendConstPtrs(raw_inputs.iter().map(|s| s.as_ptr()).collect());
+    let out_ptrs = SendMutPtrs(out_geglu.iter_mut().map(|o| o.as_mut_ptr()).collect());
+
+    #[cfg(target_arch = "aarch64")]
+    let qs_ptrs = SendConstPtrs(if any_sdot {
+        (0..batch).map(|b| acts.qs_ptr(b)).collect()
+    } else {
+        Vec::new()
+    });
+    #[cfg(target_arch = "aarch64")]
+    let sc_ptrs = SendConstPtrs(if any_sdot {
+        (0..batch).map(|b| acts.sc_ptr(b)).collect()
+    } else {
+        Vec::new()
+    });
+    #[cfg(target_arch = "aarch64")]
+    let bs_ptrs = SendConstPtrs(if any_sdot {
+        (0..batch).map(|b| acts.bsum_ptr(b)).collect()
+    } else {
+        Vec::new()
+    });
+    #[cfg(target_arch = "aarch64")]
+    let n_blocks = acts.n_blocks;
+
+    let num_chunks = rows.div_ceil(PARALLEL_ROW_CHUNK);
+    (0..num_chunks).into_par_iter().for_each(|chunk_idx| {
+        let r_start = chunk_idx * PARALLEL_ROW_CHUNK;
+        let r_end = (r_start + PARALLEL_ROW_CHUNK).min(rows);
+        let rp = &raw_ptrs;
+        let outp = &out_ptrs;
+        #[cfg(target_arch = "aarch64")]
+        let (qsp, scp, bsp) = (&qs_ptrs, &sc_ptrs, &bs_ptrs);
+
+        with_acc_buf(batch, |gate_acc| {
+            with_acc_buf(batch, |up_acc| {
+                for r in r_start..r_end {
+                    #[cfg(target_arch = "aarch64")]
+                    // SAFETY: pointers are valid for `cols` and rows `[r_start..r_end)` are disjoint.
+                    unsafe {
+                        if sdot_g {
+                            dot_row_sdot_tiled(
+                                w_gate.row_slice(r),
+                                w_gate.dtype,
+                                &qsp.0,
+                                &scp.0,
+                                &bsp.0,
+                                n_blocks,
+                                gate_acc,
+                            );
+                        } else {
+                            dot_row_neon_tiled(
+                                w_gate.row_slice(r),
+                                cols,
+                                w_gate.dtype,
+                                &rp.0,
+                                gate_acc,
+                            );
+                        }
+                        if sdot_u {
+                            dot_row_sdot_tiled(
+                                w_up.row_slice(r),
+                                w_up.dtype,
+                                &qsp.0,
+                                &scp.0,
+                                &bsp.0,
+                                n_blocks,
+                                up_acc,
+                            );
+                        } else {
+                            dot_row_neon_tiled(
+                                w_up.row_slice(r),
+                                cols,
+                                w_up.dtype,
+                                &rp.0,
+                                up_acc,
+                            );
+                        }
+                        for b in 0..batch {
+                            *outp.0[b].add(r) = gelu_tanh(gate_acc[b]) * up_acc[b];
+                        }
+                    }
+
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        let _ = (cols, rp);
+                        dot_row_scalar(w_gate.row_slice(r), w_gate.dtype, raw_inputs, gate_acc);
+                        dot_row_scalar(w_up.row_slice(r), w_up.dtype, raw_inputs, up_acc);
+                        for b in 0..batch {
+                            // SAFETY: rows `[r_start..r_end)` are disjoint.
+                            unsafe {
+                                *outp.0[b].add(r) = gelu_tanh(gate_acc[b]) * up_acc[b];
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    });
+}
+
 /// Fused LM-head matmul + greedy argmax: returns `argmax_r(dot(weights[r], inputs[b]))`
 /// for each token `b` **without allocating or writing the `[batch, vocab_size]` logits buffer**.
 ///

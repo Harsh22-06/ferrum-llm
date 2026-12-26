@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 static void copy_err(char *buf, size_t cap, const char *msg) {
@@ -26,6 +27,9 @@ static void copy_err(char *buf, size_t cap, const char *msg) {
 @property(nonatomic, strong) id<MTLLibrary> librarySafe;
 @property(nonatomic, strong) id<MTLLibrary> libraryM4;
 @property(nonatomic, assign) BOOL hasTensor;
+#if defined(__MAC_15_0)
+@property(nonatomic, strong) id<MTLResidencySet> residencySet API_AVAILABLE(macos(15.0));
+#endif
 @end
 
 @implementation FerrumMetalContext
@@ -94,7 +98,49 @@ void *ferrum_metal_create(const char *msl_source, char *err_buf, size_t err_cap)
         ctx.queue = queue;
         ctx.library = lib;
         ctx.librarySafe = libSafe;
+#if defined(__MAC_15_0)
+        if (@available(macOS 15.0, *)) {
+            MTLResidencySetDescriptor *rdesc = [[MTLResidencySetDescriptor alloc] init];
+            rdesc.label = @"ferrum.llm.residency";
+            rdesc.initialCapacity = 32;
+            NSError *rerr = nil;
+            id<MTLResidencySet> rset = [device newResidencySetWithDescriptor:rdesc error:&rerr];
+            if (rset) {
+                [queue addResidencySet:rset];
+                ctx.residencySet = rset;
+            }
+        }
+#endif
         return (void *)CFBridgingRetain(ctx);
+    }
+}
+
+void ferrum_metal_commit_residency(void *ctx_ptr, void *const *bufs, uint32_t num_bufs) {
+    if (!ctx_ptr || !bufs || num_bufs == 0) {
+        return;
+    }
+    @autoreleasepool {
+#if defined(__MAC_15_0)
+        if (@available(macOS 15.0, *)) {
+            FerrumMetalContext *ctx = (__bridge FerrumMetalContext *)ctx_ptr;
+            id<MTLResidencySet> rset = ctx.residencySet;
+            if (!rset) {
+                return;
+            }
+            for (uint32_t i = 0; i < num_bufs; i++) {
+                if (bufs[i]) {
+                    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)bufs[i];
+                    [rset addAllocation:buf];
+                }
+            }
+            [rset commit];
+            [rset requestResidency];
+        }
+#else
+        (void)ctx_ptr;
+        (void)bufs;
+        (void)num_bufs;
+#endif
     }
 }
 
@@ -103,6 +149,17 @@ void ferrum_metal_destroy(void *ctx_ptr) {
         return;
     }
     @autoreleasepool {
+        FerrumMetalContext *ctx = (__bridge FerrumMetalContext *)ctx_ptr;
+#if defined(__MAC_15_0)
+        if (@available(macOS 15.0, *)) {
+            if (ctx.residencySet) {
+                [ctx.residencySet endResidency];
+                [ctx.queue removeResidencySet:ctx.residencySet];
+                ctx.residencySet = nil;
+            }
+        }
+#endif
+        (void)ctx;
         (void)CFBridgingRelease(ctx_ptr);
     }
 }
@@ -156,6 +213,7 @@ void *ferrum_metal_buffer_wrap_nocopy(void *ctx_ptr, void *ptr, size_t len) {
         }
         size_t page_size = (size_t)getpagesize();
         size_t aligned = (len + page_size - 1) & ~(page_size - 1);
+        madvise(ptr, len, MADV_WILLNEED);
         id<MTLBuffer> buf = nil;
         if ((((uintptr_t)ptr) % page_size) == 0 && (uint64_t)aligned <= max_len) {
             buf = [ctx.device newBufferWithBytesNoCopy:ptr

@@ -37,6 +37,22 @@ private let recommendedCatalog: [RecommendedModel] = [
         url: "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
     ),
     RecommendedModel(
+        title: "Gemma-3-1B-IT",
+        arch: "gemma3",
+        quant: "Q4_K_M",
+        sizeLabel: "770 MB",
+        filename: "gemma-3-1b-it-q4_k_m.gguf",
+        url: "https://huggingface.co/unsloth/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf"
+    ),
+    RecommendedModel(
+        title: "Gemma-3-4B-IT",
+        arch: "gemma3",
+        quant: "Q4_K_M",
+        sizeLabel: "2.4 GB",
+        filename: "gemma-3-4b-it-q4_k_m.gguf",
+        url: "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf"
+    ),
+    RecommendedModel(
         title: "Qwen2.5-Coder-3B-Instruct",
         arch: "qwen2",
         quant: "Q4_K_M",

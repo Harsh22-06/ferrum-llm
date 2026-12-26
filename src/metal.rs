@@ -19,6 +19,7 @@ mod imp {
             err_cap: usize,
         ) -> *mut c_void;
         fn ferrum_metal_destroy(ctx: *mut c_void);
+        fn ferrum_metal_commit_residency(ctx: *mut c_void, bufs: *const *mut c_void, num_bufs: u32);
         fn ferrum_metal_device_name(ctx: *mut c_void, out: *mut c_char, cap: usize);
         fn ferrum_metal_buffer_alloc(ctx: *mut c_void, size_bytes: usize) -> *mut c_void;
         fn ferrum_metal_buffer_wrap_nocopy(
@@ -204,6 +205,12 @@ mod imp {
             }
             Ok(MetalCmd { ptr })
         }
+
+        pub fn commit_residency(&self, bufs: &[*mut c_void]) {
+            if !bufs.is_empty() {
+                unsafe { ferrum_metal_commit_residency(self.ptr, bufs.as_ptr(), bufs.len() as u32) };
+            }
+        }
     }
 
     impl Drop for MetalContext {
@@ -337,6 +344,7 @@ mod imp {
         row_bytes: u32,
         dtype: u32,
         batch: u32,
+        scale: f32,
     }
 
     #[repr(C)]
@@ -379,7 +387,16 @@ mod imp {
         start_pos: u32,
         layer_off: u32,
         batch: u32,
+        window_size: u32,
         scale: f32,
+        softcap: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SoftcapParams {
+        count: u32,
+        cap: f32,
     }
 
     #[repr(C)]
@@ -525,6 +542,7 @@ mod imp {
         f32_t128: MetalPipeline,
         fa_d64: MetalPipeline,
         fa_d128: MetalPipeline,
+        fa_d256: MetalPipeline,
     }
 
     impl TensorMatmulPipelines {
@@ -550,6 +568,7 @@ mod imp {
                 f32_t128: ctx.pipeline_m4("matmul_tensor_f32_t128")?,
                 fa_d64: ctx.pipeline_m4("fa_tensor_d64")?,
                 fa_d128: ctx.pipeline_m4("fa_tensor_d128")?,
+                fa_d256: ctx.pipeline_m4("fa_tensor_d256")?,
             })
         }
 
@@ -629,6 +648,8 @@ mod imp {
         bv_off: Option<usize>,
         q_norm_off: Option<usize>,
         k_norm_off: Option<usize>,
+        post_attn_norm_off: Option<usize>,
+        post_ffw_norm_off: Option<usize>,
         w_gate: GpuTensor,
         w_up: GpuTensor,
         w_down: GpuTensor,
@@ -659,6 +680,8 @@ mod imp {
         norms_buf: MetalBuffer,
         rope_cos_buf: MetalBuffer,
         rope_sin_buf: MetalBuffer,
+        rope_cos_swa_buf: Option<MetalBuffer>,
+        rope_sin_swa_buf: Option<MetalBuffer>,
         k_cache_buf: MetalBuffer,
         v_cache_buf: MetalBuffer,
         token_ids_buf: MetalBuffer,
@@ -678,6 +701,7 @@ mod imp {
         p_embed: MetalPipeline,
         p_rms_norm: MetalPipeline,
         p_rms_norm_f16: MetalPipeline,
+        p_rms_norm_inplace: MetalPipeline,
         p_rope_q: MetalPipeline,
         p_rope_k_kv: MetalPipeline,
         p_attn: MetalPipeline,
@@ -685,6 +709,10 @@ mod imp {
         p_swiglu: MetalPipeline,
         p_swiglu_v4: MetalPipeline,
         p_swiglu_f16_v4: MetalPipeline,
+        p_geglu: MetalPipeline,
+        p_geglu_v4: MetalPipeline,
+        p_geglu_f16_v4: MetalPipeline,
+        p_logit_softcap: MetalPipeline,
         p_cast_f16: MetalPipeline,
         p_cast_f16_v4: MetalPipeline,
         p_add_rms_norm: MetalPipeline,
@@ -725,6 +753,7 @@ mod imp {
             let p_embed = ctx.pipeline("embed_lookup")?;
             let p_rms_norm = ctx.pipeline("rms_norm")?;
             let p_rms_norm_f16 = ctx.pipeline("rms_norm_f16")?;
+            let p_rms_norm_inplace = ctx.pipeline("rms_norm_inplace")?;
             let p_rope_q = ctx.pipeline("rope_q")?;
             let p_rope_k_kv = ctx.pipeline("rope_k_and_kv_write")?;
             let p_attn = ctx.pipeline("gqa_causal_attention")?;
@@ -732,6 +761,10 @@ mod imp {
             let p_swiglu = ctx.pipeline("swiglu_mul")?;
             let p_swiglu_v4 = ctx.pipeline("swiglu_mul_v4")?;
             let p_swiglu_f16_v4 = ctx.pipeline("swiglu_mul_f16_v4")?;
+            let p_geglu = ctx.pipeline("geglu_mul")?;
+            let p_geglu_v4 = ctx.pipeline("geglu_mul_v4")?;
+            let p_geglu_f16_v4 = ctx.pipeline("geglu_mul_f16_v4")?;
+            let p_logit_softcap = ctx.pipeline("logit_softcap")?;
             let p_cast_f16 = ctx.pipeline("cast_f32_to_f16")?;
             let p_cast_f16_v4 = ctx.pipeline("cast_f32_to_f16_v4")?;
             let p_add_rms_norm = ctx.pipeline("add_residual_rms_norm")?;
@@ -800,6 +833,8 @@ mod imp {
                 let bv_off = opt_tensor("attn_v.bias")?;
                 let q_norm_off = opt_tensor("attn_q_norm.weight")?;
                 let k_norm_off = opt_tensor("attn_k_norm.weight")?;
+                let post_attn_norm_off = opt_tensor("post_attention_norm.weight")?;
+                let post_ffw_norm_off = opt_tensor("post_ffw_norm.weight")?;
 
                 let w_gate = GpuTensor::from_gguf(&gguf, &format!("blk.{l}.ffn_gate.weight"))?;
                 let w_up = GpuTensor::from_gguf(&gguf, &format!("blk.{l}.ffn_up.weight"))?;
@@ -817,6 +852,8 @@ mod imp {
                     bv_off,
                     q_norm_off,
                     k_norm_off,
+                    post_attn_norm_off,
+                    post_ffw_norm_off,
                     w_gate,
                     w_up,
                     w_down,
@@ -834,9 +871,10 @@ mod imp {
                 None
             };
             let base = config.rope_freq_base as f64;
+            let rope_scale = config.rope_scaling_factor as f64;
             let mut inv_freqs = Vec::with_capacity(rope_half);
             for i in 0..rope_half {
-                let mut inv = 1.0 / base.powf((2 * i) as f64 / config.rope_dim as f64);
+                let mut inv = 1.0 / (base.powf((2 * i) as f64 / config.rope_dim as f64) * rope_scale);
                 if let Some(ref factors) = rope_factors {
                     if let Some(&f) = factors.get(i) {
                         inv /= f as f64;
@@ -858,6 +896,35 @@ mod imp {
             rope_cos_buf.write_slice(&rope_cos);
             let mut rope_sin_buf = ctx.alloc_buffer(rope_sin.len() * 4)?;
             rope_sin_buf.write_slice(&rope_sin);
+
+            // Optional local SWA RoPE table (e.g., Gemma 3 10k local / 1M global).
+            let need_swa_rope = config.sliding_window > 0
+                && ((config.rope_freq_base_swa - config.rope_freq_base).abs() > 1e-3
+                    || (config.rope_scaling_factor - 1.0).abs() > 1e-6);
+            let (rope_cos_swa_buf, rope_sin_swa_buf) = if need_swa_rope {
+                let swa_base = config.rope_freq_base_swa as f64;
+                let mut swa_freqs = Vec::with_capacity(rope_half);
+                for i in 0..rope_half {
+                    swa_freqs.push(1.0 / swa_base.powf((2 * i) as f64 / config.rope_dim as f64));
+                }
+                let mut cs = Vec::with_capacity(max_seq_len * rope_half);
+                let mut sn = Vec::with_capacity(max_seq_len * rope_half);
+                for pos in 0..max_seq_len {
+                    let p = pos as f64;
+                    for &inv in &swa_freqs {
+                        let angle = p * inv;
+                        cs.push(angle.cos() as f32);
+                        sn.push(angle.sin() as f32);
+                    }
+                }
+                let mut cb = ctx.alloc_buffer(cs.len() * 4)?;
+                cb.write_slice(&cs);
+                let mut sb = ctx.alloc_buffer(sn.len() * 4)?;
+                sb.write_slice(&sn);
+                (Some(cb), Some(sb))
+            } else {
+                (None, None)
+            };
 
             // Allocate contiguous f16 KV caches: [n_layers, max_seq_len, kv_dim].
             let kv_dim = config.n_kv_heads * config.head_dim;
@@ -886,13 +953,47 @@ mod imp {
             let logits_buf = ctx.alloc_buffer(METAL_MAX_LOGIT_BATCH * vocab_size * 4)?;
             let argmax_out_buf = ctx.alloc_buffer(METAL_MAX_LOGIT_BATCH * 4)?;
 
-            let rope_neox = matches!(config.arch.as_str(), "qwen2" | "qwen3");
+            let mut resident = vec![
+                weights_buf.raw(),
+                norms_buf.raw(),
+                rope_cos_buf.raw(),
+                rope_sin_buf.raw(),
+                k_cache_buf.raw(),
+                v_cache_buf.raw(),
+                token_ids_buf.raw(),
+                hidden_buf.raw(),
+                norm_buf.raw(),
+                x_half_buf.raw(),
+                q_buf.raw(),
+                k_buf.raw(),
+                v_buf.raw(),
+                attn_out_buf.raw(),
+                proj_out_buf.raw(),
+                gate_buf.raw(),
+                up_buf.raw(),
+                logits_buf.raw(),
+                argmax_out_buf.raw(),
+            ];
+            if let Some(ref b) = rope_cos_swa_buf {
+                resident.push(b.raw());
+            }
+            if let Some(ref b) = rope_sin_swa_buf {
+                resident.push(b.raw());
+            }
+            ctx.commit_residency(&resident);
+
+            let rope_neox = matches!(
+                config.arch.as_str(),
+                "qwen2" | "qwen3" | "gemma" | "gemma2" | "gemma3"
+            );
 
             Ok(Self {
                 weights_buf,
                 norms_buf,
                 rope_cos_buf,
                 rope_sin_buf,
+                rope_cos_swa_buf,
+                rope_sin_swa_buf,
                 k_cache_buf,
                 v_cache_buf,
                 token_ids_buf,
@@ -911,6 +1012,7 @@ mod imp {
                 p_embed,
                 p_rms_norm,
                 p_rms_norm_f16,
+                p_rms_norm_inplace,
                 p_rope_q,
                 p_rope_k_kv,
                 p_attn,
@@ -918,6 +1020,10 @@ mod imp {
                 p_swiglu,
                 p_swiglu_v4,
                 p_swiglu_f16_v4,
+                p_geglu,
+                p_geglu_v4,
+                p_geglu_f16_v4,
+                p_logit_softcap,
                 p_cast_f16,
                 p_cast_f16_v4,
                 p_add_rms_norm,
@@ -1085,7 +1191,9 @@ mod imp {
             let ffn_dim = self.config.ffn_dim;
             let eps = self.config.rms_norm_eps;
             let rope_half = self.config.rope_dim / 2;
-            let attn_scale = 1.0 / (head_dim as f32).sqrt();
+            let attn_scale = self.config.attn_scale;
+            let attn_softcap = self.config.attn_logit_softcap;
+            let use_geglu = self.config.use_geglu;
             let neox = u32::from(self.rope_neox);
             let ffn_count = batch * ffn_dim;
             let ffn_gx = ffn_count.div_ceil(256) as u32;
@@ -1145,13 +1253,29 @@ mod imp {
                 }
                 cmd.barrier();
 
+                let layer_swa = self.config.layer_sliding_window(l);
+                let (rc_raw, rs_raw) = if layer_swa > 0 {
+                    (
+                        self.rope_cos_swa_buf
+                            .as_ref()
+                            .unwrap_or(&self.rope_cos_buf)
+                            .raw(),
+                        self.rope_sin_swa_buf
+                            .as_ref()
+                            .unwrap_or(&self.rope_sin_buf)
+                            .raw(),
+                    )
+                } else {
+                    (self.rope_cos_buf.raw(), self.rope_sin_buf.raw())
+                };
+
                 // Fused optional per-head QK-Norm + RoPE + KV cache write (concurrent q vs k/v).
                 cmd.dispatch(
                     &self.p_rope_q,
                     &[
                         self.q_buf.raw(),
-                        self.rope_cos_buf.raw(),
-                        self.rope_sin_buf.raw(),
+                        rc_raw,
+                        rs_raw,
                         self.norms_buf.raw(),
                     ],
                     &[0, 0, 0, layer.q_norm_off.unwrap_or(0)],
@@ -1174,8 +1298,8 @@ mod imp {
                     &[
                         self.k_buf.raw(),
                         self.v_buf.raw(),
-                        self.rope_cos_buf.raw(),
-                        self.rope_sin_buf.raw(),
+                        rc_raw,
+                        rs_raw,
                         self.k_cache_buf.raw(),
                         self.v_cache_buf.raw(),
                         self.norms_buf.raw(),
@@ -1197,7 +1321,7 @@ mod imp {
                 );
                 cmd.barrier();
 
-                // Causal GQA attention: Metal 4 tensor FlashAttention for prefill (head_dim 64/128),
+                // Causal GQA attention: Metal 4 tensor FlashAttention for prefill (head_dim 64/128/256),
                 // tiled Metal 3 FlashAttention fallback, vectorized 8-sg attention for decode/verify.
                 let attn_params = AttnParams {
                     n_heads: n_heads as u32,
@@ -1207,14 +1331,16 @@ mod imp {
                     start_pos: start_pos as u32,
                     layer_off,
                     batch: batch as u32,
+                    window_size: layer_swa as u32,
                     scale: attn_scale,
+                    softcap: attn_softcap,
                 };
-                if use_m4 && (head_dim == 64 || head_dim == 128) {
+                if use_m4 && (head_dim == 64 || head_dim == 128 || head_dim == 256) {
                     let m4 = self.p_matmul_m4.as_ref().expect("checked use_m4");
-                    let fa_pso = if head_dim == 64 {
-                        &m4.fa_d64
-                    } else {
-                        &m4.fa_d128
+                    let (fa_pso, bq) = match head_dim {
+                        64 => (&m4.fa_d64, 32usize),
+                        128 => (&m4.fa_d128, 32usize),
+                        _ => (&m4.fa_d256, 16usize),
                     };
                     cmd.dispatch(
                         fa_pso,
@@ -1226,7 +1352,7 @@ mod imp {
                         ],
                         &[0, 0, 0, 0],
                         &attn_params,
-                        (n_heads as u32, batch.div_ceil(32) as u32, 1),
+                        (n_heads as u32, batch.div_ceil(bq) as u32, 1),
                         (32, 4, 1),
                     );
                     cmd.barrier();
@@ -1272,6 +1398,22 @@ mod imp {
                 }
                 cmd.barrier();
 
+                // Optional Gemma 2/3 post-attention RMSNorm before residual add.
+                if let Some(post_attn_off) = layer.post_attn_norm_off {
+                    cmd.dispatch(
+                        &self.p_rms_norm_inplace,
+                        &[self.proj_out_buf.raw(), self.norms_buf.raw()],
+                        &[0, post_attn_off],
+                        &RmsNormParams {
+                            dim: hidden_dim as u32,
+                            eps,
+                        },
+                        (batch as u32, 1, 1),
+                        (256, 1, 1),
+                    );
+                    cmd.barrier();
+                }
+
                 // Fused residual add & pre-FFN RMSNorm (writes half4 directly into x_half_buf on M4 prefill).
                 if use_m4 {
                     cmd.dispatch(
@@ -1310,15 +1452,20 @@ mod imp {
                 }
                 cmd.barrier();
 
-                // SwiGLU MLP: fused gate+up+silu for B=1 when dtypes match; zero-cast M4 half-tensor path for prefill.
+                // SwiGLU / GeGLU MLP: fused gate+up+silu for B=1 when SwiGLU & dtypes match.
                 if use_m4 {
                     self.encode_matmul_m4(cmd, layer.w_gate, None, &self.gate_buf, batch);
                     self.encode_matmul_m4(cmd, layer.w_up, None, &self.up_buf, batch);
                     cmd.barrier();
                     if ffn_count.is_multiple_of(4) {
                         let ffn4 = ffn_count / 4;
+                        let act_pso = if use_geglu {
+                            &self.p_geglu_f16_v4
+                        } else {
+                            &self.p_swiglu_f16_v4
+                        };
                         cmd.dispatch(
-                            &self.p_swiglu_f16_v4,
+                            act_pso,
                             &[self.gate_buf.raw(), self.up_buf.raw(), self.x_half_buf.raw()],
                             &[0, 0, 0],
                             &ElemParams {
@@ -1328,8 +1475,13 @@ mod imp {
                             (256, 1, 1),
                         );
                     } else {
+                        let act_pso = if use_geglu {
+                            &self.p_geglu
+                        } else {
+                            &self.p_swiglu
+                        };
                         cmd.dispatch(
-                            &self.p_swiglu,
+                            act_pso,
                             &[self.gate_buf.raw(), self.up_buf.raw()],
                             &[0, 0],
                             &ElemParams {
@@ -1343,7 +1495,7 @@ mod imp {
                     }
                     cmd.barrier();
                     self.encode_matmul_m4(cmd, layer.w_down, None, &self.proj_out_buf, batch);
-                } else if batch == 1 && layer.w_gate.dtype == layer.w_up.dtype {
+                } else if !use_geglu && batch == 1 && layer.w_gate.dtype == layer.w_up.dtype {
                     if let Some(pso_swiglu) = self.p_matmul.for_dtype_swiglu_b1(layer.w_gate.dtype) {
                         let gx = layer.w_gate.rows.div_ceil(8) as u32;
                         cmd.dispatch(
@@ -1402,8 +1554,13 @@ mod imp {
                     cmd.barrier();
                     if ffn_count.is_multiple_of(4) {
                         let ffn4 = ffn_count / 4;
+                        let act_pso = if use_geglu {
+                            &self.p_geglu_v4
+                        } else {
+                            &self.p_swiglu_v4
+                        };
                         cmd.dispatch(
-                            &self.p_swiglu_v4,
+                            act_pso,
                             &[self.gate_buf.raw(), self.up_buf.raw()],
                             &[0, 0],
                             &ElemParams {
@@ -1413,8 +1570,13 @@ mod imp {
                             (256, 1, 1),
                         );
                     } else {
+                        let act_pso = if use_geglu {
+                            &self.p_geglu
+                        } else {
+                            &self.p_swiglu
+                        };
                         cmd.dispatch(
-                            &self.p_swiglu,
+                            act_pso,
                             &[self.gate_buf.raw(), self.up_buf.raw()],
                             &[0, 0],
                             &ElemParams {
@@ -1429,6 +1591,21 @@ mod imp {
                 }
                 cmd.barrier();
                 if let Some(next_layer) = self.layers.get(l + 1) {
+                    // Optional Gemma 2/3 post-FFW RMSNorm before residual add.
+                    if let Some(post_ffw_off) = layer.post_ffw_norm_off {
+                        cmd.dispatch(
+                            &self.p_rms_norm_inplace,
+                            &[self.proj_out_buf.raw(), self.norms_buf.raw()],
+                            &[0, post_ffw_off],
+                            &RmsNormParams {
+                                dim: hidden_dim as u32,
+                                eps,
+                            },
+                            (batch as u32, 1, 1),
+                            (256, 1, 1),
+                        );
+                        cmd.barrier();
+                    }
                     // Fuse residual add with next layer's pre-attention RMSNorm.
                     if use_m4 {
                         cmd.dispatch(
@@ -1527,6 +1704,7 @@ mod imp {
                         row_bytes: embd_row_bytes,
                         dtype: embd_dtype,
                         batch: chunk_len as u32,
+                        scale: self.config.embd_scale,
                     },
                     (chunk_len as u32, 1, 1),
                     (256, 1, 1),
@@ -1544,6 +1722,21 @@ mod imp {
                         ((chunk_len - 1) * hidden_dim * 4, 1usize)
                     };
                     out_rows = lm_batch;
+
+                    if let Some(post_ffw_off) = self.layers.last().and_then(|l| l.post_ffw_norm_off) {
+                        cmd.dispatch(
+                            &self.p_rms_norm_inplace,
+                            &[self.proj_out_buf.raw(), self.norms_buf.raw()],
+                            &[lm_hidden_off, post_ffw_off],
+                            &RmsNormParams {
+                                dim: hidden_dim as u32,
+                                eps,
+                            },
+                            (lm_batch as u32, 1, 1),
+                            (256, 1, 1),
+                        );
+                        cmd.barrier();
+                    }
 
                     cmd.dispatch(
                         &self.p_add_rms_norm,
@@ -1587,6 +1780,20 @@ mod imp {
                                 vocab_size: vocab_size as u32,
                             },
                             (lm_batch as u32, 1, 1),
+                            (256, 1, 1),
+                        );
+                    } else if self.config.final_logit_softcap > 0.0 {
+                        let total_logits = lm_batch * vocab_size;
+                        cmd.barrier();
+                        cmd.dispatch(
+                            &self.p_logit_softcap,
+                            &[self.logits_buf.raw()],
+                            &[0],
+                            &SoftcapParams {
+                                count: total_logits as u32,
+                                cap: self.config.final_logit_softcap,
+                            },
+                            (total_logits.div_ceil(256) as u32, 1, 1),
                             (256, 1, 1),
                         );
                     }
@@ -2165,7 +2372,9 @@ mod imp {
                         start_pos: start_pos as u32,
                         layer_off: 0,
                         batch: batch as u32,
+                        window_size: 0,
                         scale,
+                        softcap: 0.0,
                     };
 
                     let mut cmd = ctx.begin_cmd().unwrap();
@@ -2199,6 +2408,98 @@ mod imp {
                         "M4 fa_tensor mismatch head_dim={head_dim} start_pos={start_pos}: max_abs={max_abs}"
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn metal_m4_fa_tensor_d256_swa_softcap_matches_decode_attn() {
+            let ctx = match MetalContext::new() {
+                Ok(c) => c,
+                Err(err) if err.contains("no Metal GPU device") => {
+                    eprintln!("Skipping Metal 4 FA d256 test: {err}");
+                    return;
+                }
+                Err(err) => panic!("MetalContext::new failed: {err}"),
+            };
+            if !ctx.has_tensor {
+                eprintln!("Skipping Metal 4 FA d256 test: device/env does not expose Metal 4 tensor ops");
+                return;
+            }
+            let p_decode = ctx.pipeline("gqa_causal_attention").expect("load decode attn");
+            let m4 = TensorMatmulPipelines::load(&ctx).expect("load Metal 4 pipelines");
+
+            let batch = 49usize;
+            let n_heads = 4usize;
+            let n_kv_heads = 1usize;
+            let head_dim = 256usize;
+
+            for (start_pos, window_size, softcap) in [(0usize, 0u32, 0.0f32), (35, 32, 50.0)] {
+                let total_pos = start_pos + batch;
+                let kv_dim = n_kv_heads * head_dim;
+                let scale = 1.0 / (head_dim as f32).sqrt();
+
+                let q_data: Vec<f32> = (0..(batch * n_heads * head_dim))
+                    .map(|i| (((i * 29) % 97) as f32 - 48.0) * 0.025)
+                    .collect();
+                let k_data: Vec<half::f16> = (0..(total_pos * kv_dim))
+                    .map(|i| half::f16::from_f32((((i * 41) % 89) as f32 - 44.0) * 0.025))
+                    .collect();
+                let v_data: Vec<half::f16> = (0..(total_pos * kv_dim))
+                    .map(|i| half::f16::from_f32((((i * 53) % 83) as f32 - 41.0) * 0.025))
+                    .collect();
+
+                let mut q_buf = ctx.alloc_buffer(q_data.len() * 4).unwrap();
+                q_buf.write_slice(&q_data);
+                let mut k_buf = ctx.alloc_buffer(k_data.len() * 2).unwrap();
+                k_buf.write_slice(&k_data);
+                let mut v_buf = ctx.alloc_buffer(v_data.len() * 2).unwrap();
+                v_buf.write_slice(&v_data);
+                let out_dec = ctx.alloc_buffer(q_data.len() * 4).unwrap();
+                let out_fa = ctx.alloc_buffer(q_data.len() * 2).unwrap();
+
+                let params = AttnParams {
+                    n_heads: n_heads as u32,
+                    n_kv_heads: n_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    kv_dim: kv_dim as u32,
+                    start_pos: start_pos as u32,
+                    layer_off: 0,
+                    batch: batch as u32,
+                    window_size,
+                    scale,
+                    softcap,
+                };
+
+                let mut cmd = ctx.begin_cmd().unwrap();
+                cmd.dispatch(
+                    &p_decode,
+                    &[q_buf.raw(), k_buf.raw(), v_buf.raw(), out_dec.raw()],
+                    &[0, 0, 0, 0],
+                    &params,
+                    (n_heads as u32, batch as u32, 1),
+                    (32, 8, 1),
+                );
+                cmd.dispatch(
+                    &m4.fa_d256,
+                    &[q_buf.raw(), k_buf.raw(), v_buf.raw(), out_fa.raw()],
+                    &[0, 0, 0, 0],
+                    &params,
+                    (n_heads as u32, batch.div_ceil(16) as u32, 1),
+                    (32, 4, 1),
+                );
+                cmd.commit_and_wait().unwrap();
+
+                let d_out = out_dec.as_slice::<f32>(q_data.len());
+                let fa_out = out_fa.as_slice::<half::f16>(q_data.len());
+                let max_abs = d_out
+                    .iter()
+                    .zip(fa_out.iter())
+                    .map(|(&a, &b)| (a - b.to_f32()).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_abs < 5e-3,
+                    "M4 fa_d256 mismatch start_pos={start_pos} swa={window_size} softcap={softcap}: max_abs={max_abs}"
+                );
             }
         }
 
@@ -2254,7 +2555,9 @@ mod imp {
                         start_pos: start_pos as u32,
                         layer_off: 0,
                         batch: batch as u32,
+                        window_size: 0,
                         scale,
+                        softcap: 0.0,
                     };
 
                     let mut cmd = ctx.begin_cmd().unwrap();
@@ -2289,6 +2592,63 @@ mod imp {
                     );
                 }
             }
+        }
+
+        #[test]
+        fn metal_gemma3_matches_cpu_logits() {
+            let model_path = Path::new("models/gemma-3-1b-it-q4_k_m.gguf");
+            if !model_path.exists() {
+                return;
+            }
+            match MetalContext::new() {
+                Ok(_) => {}
+                Err(err) if err.contains("no Metal GPU device") => {
+                    eprintln!("Skipping Metal Gemma 3 test: {err}");
+                    return;
+                }
+                Err(err) => panic!("MetalContext::new failed: {err}"),
+            }
+            // <bos><start_of_turn>user\nHello<end_of_turn>\n<start_of_turn>model\n
+            let prompt = [2u32, 105, 2364, 107, 9259, 106, 107, 105, 4368, 107];
+
+            let gguf_cpu = GgufFile::open(model_path).unwrap();
+            let mut cpu = Transformer::from_gguf(gguf_cpu).unwrap();
+            let mut kv_cpu = KVCache::new(
+                cpu.config.n_layers,
+                128,
+                cpu.config.n_kv_heads,
+                cpu.config.head_dim,
+            );
+            let cpu_logits = cpu.forward_batch(&prompt, 0, &mut kv_cpu, false);
+
+            let gguf_gpu = GgufFile::open(model_path).unwrap();
+            let mut gpu = MetalTransformer::from_gguf(gguf_gpu, 128).unwrap();
+            let gpu_logits = gpu.forward_batch(&prompt, 0, false);
+
+            let c = &cpu_logits[0];
+            let g = &gpu_logits[0];
+            let err = l2_rel_err(g, c);
+            assert!(
+                err < 2e-2,
+                "Metal vs CPU Gemma 3 logit L2 rel err too high: {err}"
+            );
+
+            let cpu_top = c
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap()
+                .0;
+            let gpu_top = g
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap()
+                .0;
+            assert_eq!(
+                cpu_top, gpu_top,
+                "Gemma 3 top-1 token mismatch: CPU {cpu_top} vs GPU {gpu_top}"
+            );
         }
 
         #[test]

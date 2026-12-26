@@ -131,6 +131,43 @@ pub struct ModelConfig {
     pub rms_norm_eps: f32,
     pub rope_freq_base: f32,
     pub rope_dim: usize,
+    pub embd_scale: f32,
+    pub use_geglu: bool,
+    pub attn_scale: f32,
+    pub attn_logit_softcap: f32,
+    pub final_logit_softcap: f32,
+    pub sliding_window: usize,
+    pub sliding_window_pattern: usize,
+    pub rope_freq_base_swa: f32,
+    pub rope_scaling_factor: f32,
+}
+
+impl ModelConfig {
+    /// Returns the sliding-window size for `layer_idx`, or `0` for full global attention.
+    #[inline]
+    pub fn layer_sliding_window(&self, layer_idx: usize) -> usize {
+        if self.sliding_window == 0 {
+            return 0;
+        }
+        match self.arch.as_str() {
+            "gemma2" => {
+                if layer_idx.is_multiple_of(2) {
+                    self.sliding_window
+                } else {
+                    0
+                }
+            }
+            "gemma3" => {
+                let pat = self.sliding_window_pattern.max(1);
+                if (layer_idx + 1).is_multiple_of(pat) {
+                    0
+                } else {
+                    self.sliding_window
+                }
+            }
+            _ => self.sliding_window,
+        }
+    }
 }
 
 /// Memory-mapped GGUF v2/v3 file with parsed metadata and tensor index.
@@ -631,6 +668,61 @@ impl GgufFile {
             })
             .ok_or_else(|| "unable to determine vocab_size".to_string())?;
 
+        let is_gemma = matches!(arch.as_str(), "gemma" | "gemma2" | "gemma3");
+        let embd_scale = if is_gemma {
+            (hidden_dim as f32).sqrt()
+        } else {
+            1.0
+        };
+        let use_geglu = is_gemma;
+        let attn_scale = if let Some(scalar) =
+            self.get_f32(&format!("{arch}.attention.query_pre_attn_scalar"))
+        {
+            if scalar > 0.0 {
+                1.0 / scalar.sqrt()
+            } else {
+                1.0 / (head_dim as f32).sqrt()
+            }
+        } else if (arch == "gemma2" && hidden_dim == 4608)
+            || (arch == "gemma3" && hidden_dim == 5376)
+        {
+            1.0 / (hidden_dim as f32 / n_heads as f32).sqrt()
+        } else {
+            1.0 / (head_dim as f32).sqrt()
+        };
+        let attn_logit_softcap = self
+            .get_f32(&format!("{arch}.attn_logit_softcapping"))
+            .unwrap_or(0.0);
+        let final_logit_softcap = self
+            .get_f32(&format!("{arch}.final_logit_softcapping"))
+            .unwrap_or(0.0);
+        let sliding_window = self
+            .get_usize(&format!("{arch}.attention.sliding_window"))
+            .unwrap_or(0);
+        let sliding_window_pattern = self
+            .get_usize(&format!("{arch}.attention.sliding_window_pattern"))
+            .unwrap_or(match arch.as_str() {
+                "gemma2" => 2,
+                "gemma3" => 6,
+                _ => 0,
+            });
+        let rope_freq_base_swa = self
+            .get_f32(&format!("{arch}.rope.freq_base_swa"))
+            .unwrap_or(if arch == "gemma3" {
+                10_000.0
+            } else {
+                rope_freq_base
+            });
+        let rope_scaling_factor = if self.get_str(&format!("{arch}.rope.scaling.type"))
+            == Some("linear")
+        {
+            self.get_f32(&format!("{arch}.rope.scaling.factor"))
+                .filter(|&f| f > 0.0)
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
+
         Ok(ModelConfig {
             arch,
             n_layers,
@@ -644,6 +736,15 @@ impl GgufFile {
             rms_norm_eps,
             rope_freq_base,
             rope_dim,
+            embd_scale,
+            use_geglu,
+            attn_scale,
+            attn_logit_softcap,
+            final_logit_softcap,
+            sliding_window,
+            sliding_window_pattern,
+            rope_freq_base_swa,
+            rope_scaling_factor,
         })
     }
 
@@ -673,6 +774,24 @@ impl GgufFile {
             println!("  rms_norm_eps       : {:e}", cfg.rms_norm_eps);
             println!("  rope_freq_base     : {}", cfg.rope_freq_base);
             println!("  rope_dim           : {}", cfg.rope_dim);
+            if cfg.sliding_window > 0 {
+                println!(
+                    "  sliding_window     : {} (pattern={}, rope_swa={})",
+                    cfg.sliding_window, cfg.sliding_window_pattern, cfg.rope_freq_base_swa
+                );
+            }
+            if cfg.attn_logit_softcap > 0.0 || cfg.final_logit_softcap > 0.0 {
+                println!(
+                    "  softcapping        : attn={}, final={}",
+                    cfg.attn_logit_softcap, cfg.final_logit_softcap
+                );
+            }
+            if cfg.embd_scale != 1.0 || cfg.use_geglu {
+                println!(
+                    "  gemma features     : embd_scale={:.3}, geglu={}",
+                    cfg.embd_scale, cfg.use_geglu
+                );
+            }
             println!(
                 "  tied embeddings    : {}",
                 !self.tensors.contains_key("output.weight")

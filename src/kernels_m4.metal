@@ -311,8 +311,8 @@ DEFINE_MATMUL_TENSOR(matmul_tensor_bf16_t128, 64, 128, 32, static_cast<int>(dyna
 DEFINE_MATMUL_TENSOR(matmul_tensor_f32_t128,  64, 128, 32, static_cast<int>(dynamic_extent), p.cols * 4u,           DEQUANT_F32_BODY)
 
 // ============================================================================
-// Metal 4 Tensor Core FlashAttention (BQ=32, BC=32, NSG=4)
-// grid: (n_heads, ceil(batch / 32), 1), tg: (32, 4, 1)
+// Metal 4 Tensor Core FlashAttention (NSG=4, optional sliding window & softcap)
+// grid: (n_heads, ceil(batch / BQ), 1), tg: (32, 4, 1)
 // Computes S = Q_scaled * K^T and O += P * V on M5 Neural Accelerators;
 // writes FP16 attention output directly into x_half_buf (zero cast for O proj).
 // ============================================================================
@@ -325,10 +325,12 @@ struct AttnParams {
     uint start_pos;
     uint layer_off;
     uint batch;
+    uint window_size;
     float scale;
+    float softcap;
 };
 
-#define DEFINE_FA_TENSOR(NAME, DK) \
+#define DEFINE_FA_TENSOR(NAME, BQ, DK) \
 kernel void NAME( \
     device const float *q [[buffer(0)]], \
     device const half *k_cache [[buffer(1)]], \
@@ -340,19 +342,24 @@ kernel void NAME( \
     uint simd_id [[simdgroup_index_in_threadgroup]], \
     uint lane [[thread_index_in_simdgroup]] \
 ) { \
-    uint b0 = tg_id.y * 32u; \
+    constexpr uint ROWS_PER_SG = (BQ) / 4u; \
+    uint b0 = tg_id.y * (BQ); \
     if (b0 >= p.batch) return; \
     uint h = tg_id.x; \
     uint heads_per_kv = p.n_heads / p.n_kv_heads; \
     uint kv_h = h / heads_per_kv; \
-    uint max_pos_tg = p.start_pos + min(p.batch - 1u, b0 + 31u); \
-    threadgroup half sh_q[32u * (DK)]; \
-    threadgroup float sh_s[32u * 32u]; \
-    threadgroup half sh_p[32u * 32u]; \
-    threadgroup float sh_rescale[32u]; \
-    threadgroup float sh_inv_l[32u]; \
+    uint max_pos_tg = p.start_pos + min(p.batch - 1u, b0 + (BQ) - 1u); \
+    uint min_kv_tg = (p.window_size > 0u && (p.start_pos + b0 + 1u) > p.window_size) \
+        ? (p.start_pos + b0 + 1u - p.window_size) \
+        : 0u; \
+    uint kv_start = (min_kv_tg / 32u) * 32u; \
+    threadgroup half sh_q[(BQ) * (DK)]; \
+    threadgroup float sh_s[(BQ) * 32u]; \
+    threadgroup half sh_p[(BQ) * 32u]; \
+    threadgroup float sh_rescale[(BQ)]; \
+    threadgroup float sh_inv_l[(BQ)]; \
     constexpr uint DK4 = (DK) / 4u; \
-    constexpr uint Q_ITEMS4 = 32u * DK4; \
+    constexpr uint Q_ITEMS4 = (BQ) * DK4; \
     for (uint i = tid; i < Q_ITEMS4; i += 128u) { \
         uint qr = i / DK4; \
         uint d4 = i % DK4; \
@@ -368,18 +375,18 @@ kernel void NAME( \
     device half *k_head = (device half *)(k_cache + ulong(p.layer_off) + ulong(kv_h) * ulong(DK)); \
     device half *v_head = (device half *)(v_cache + ulong(p.layer_off) + ulong(kv_h) * ulong(DK)); \
     constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor( \
-        32, 32, (DK), false, true, true, \
+        (BQ), 32, (DK), false, true, true, \
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply \
     ); \
     constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor( \
-        32, (DK), static_cast<int>(dynamic_extent), false, false, true, \
+        (BQ), (DK), static_cast<int>(dynamic_extent), false, false, true, \
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate \
     ); \
     mpp::tensor_ops::matmul2d<qk_desc, execution_simdgroups<4>> mm_qk; \
     mpp::tensor_ops::matmul2d<pv_desc, execution_simdgroups<4>> mm_pv; \
-    auto tQ = tensor(sh_q, dextents<int32_t, 2>((DK), 32), array<int, 2>({1, (DK)})); \
-    auto tS = tensor(sh_s, dextents<int32_t, 2>(32, 32), array<int, 2>({1, 32})); \
-    auto tP_proto = tensor(sh_p, dextents<int32_t, 2>(32, 32), array<int, 2>({1, 32})); \
+    auto tQ = tensor(sh_q, dextents<int32_t, 2>((DK), (BQ)), array<int, 2>({1, (DK)})); \
+    auto tS = tensor(sh_s, dextents<int32_t, 2>(32, (BQ)), array<int, 2>({1, 32})); \
+    auto tP_proto = tensor(sh_p, dextents<int32_t, 2>(32, (BQ)), array<int, 2>({1, 32})); \
     auto tV_proto = tensor(v_head, dextents<int32_t, 2>((DK), 32), array<int, 2>({1, int(p.kv_dim)})); \
     auto oT = mm_pv.get_destination_cooperative_tensor<decltype(tP_proto), decltype(tV_proto), float>(); \
     _Pragma("clang loop unroll(full)") \
@@ -388,20 +395,30 @@ kernel void NAME( \
             oT[i] = 0.0f; \
         } \
     } \
-    float m_row[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}; \
-    float l_row[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}; \
-    for (uint kv0 = 0u; kv0 <= max_pos_tg; kv0 += 32u) { \
+    float m_row[ROWS_PER_SG]; \
+    float l_row[ROWS_PER_SG]; \
+    for (uint r = 0u; r < ROWS_PER_SG; ++r) { \
+        m_row[r] = 0.0f; \
+        l_row[r] = 0.0f; \
+    } \
+    for (uint kv0 = kv_start; kv0 <= max_pos_tg; kv0 += 32u) { \
         int kv_len = min(32, int(max_pos_tg + 1u - kv0)); \
         auto tK = tensor(k_head + ulong(kv0) * ulong(p.kv_dim), dextents<int32_t, 2>((DK), kv_len), array<int, 2>({1, int(p.kv_dim)})); \
         mm_qk.run(tQ, tK, tS); \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
-        for (uint r = 0u; r < 8u; ++r) { \
-            uint qr = simd_id * 8u + r; \
+        for (uint r = 0u; r < ROWS_PER_SG; ++r) { \
+            uint qr = simd_id * ROWS_PER_SG + r; \
             uint b = b0 + qr; \
             uint pos = p.start_pos + b; \
-            if (b < p.batch && kv0 <= pos) { \
-                bool valid_col = (int(lane) < kv_len) && (kv0 + lane <= pos); \
+            uint t_start_q = (p.window_size > 0u && (pos + 1u) > p.window_size) \
+                ? (pos + 1u - p.window_size) \
+                : 0u; \
+            if (b < p.batch && kv0 <= pos && (kv0 + 32u) > t_start_q) { \
+                bool valid_col = (int(lane) < kv_len) && (kv0 + lane <= pos) && (kv0 + lane >= t_start_q); \
                 float s = valid_col ? sh_s[qr * 32u + lane] : -FLT_MAX; \
+                if (valid_col && p.softcap > 0.0f) { \
+                    s = p.softcap * tanh(clamp(s / p.softcap, -10.0f, 10.0f)); \
+                } \
                 float tile_max = simd_max(s); \
                 float m_new = (l_row[r] == 0.0f) ? tile_max : max(m_row[r], tile_max); \
                 float alpha = (l_row[r] == 0.0f) ? 0.0f : exp(m_row[r] - m_new); \
@@ -417,7 +434,7 @@ kernel void NAME( \
             } \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
-        if (kv0 > 0u) { \
+        if (kv0 > kv_start) { \
             _Pragma("clang loop unroll(full)") \
             for (uint16_t i = 0u; i < oT.get_capacity(); ++i) { \
                 if (oT.is_valid_element(i)) { \
@@ -425,14 +442,14 @@ kernel void NAME( \
                 } \
             } \
         } \
-        auto tP = tensor(sh_p, dextents<int32_t, 2>(kv_len, 32), array<int, 2>({1, 32})); \
+        auto tP = tensor(sh_p, dextents<int32_t, 2>(kv_len, (BQ)), array<int, 2>({1, 32})); \
         auto tV = tensor(v_head + ulong(kv0) * ulong(p.kv_dim), dextents<int32_t, 2>((DK), kv_len), array<int, 2>({1, int(p.kv_dim)})); \
         mm_pv.run(tP, tV, oT); \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
     if (lane == 0u) { \
-        for (uint r = 0u; r < 8u; ++r) { \
-            sh_inv_l[simd_id * 8u + r] = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f; \
+        for (uint r = 0u; r < ROWS_PER_SG; ++r) { \
+            sh_inv_l[simd_id * ROWS_PER_SG + r] = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f; \
         } \
     } \
     threadgroup_barrier(mem_flags::mem_threadgroup); \
@@ -450,5 +467,6 @@ kernel void NAME( \
     } \
 }
 
-DEFINE_FA_TENSOR(fa_tensor_d64, 64)
-DEFINE_FA_TENSOR(fa_tensor_d128, 128)
+DEFINE_FA_TENSOR(fa_tensor_d64,  32, 64)
+DEFINE_FA_TENSOR(fa_tensor_d128, 32, 128)
+DEFINE_FA_TENSOR(fa_tensor_d256, 16, 256)

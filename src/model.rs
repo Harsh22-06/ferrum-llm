@@ -3,8 +3,8 @@ use rayon::prelude::*;
 use crate::gguf::{GgufFile, ModelConfig};
 use crate::kv_cache::KVCache;
 use crate::quant::{
-    axpy_f32_f16, batched_matmul, batched_matmul_argmax, batched_matmul_qkv, batched_matmul_swiglu,
-    dot_f32_f16, GgmlType, QuantMatrix, QuantizedActBatch,
+    axpy_f32_f16, batched_matmul, batched_matmul_argmax, batched_matmul_geglu, batched_matmul_qkv,
+    batched_matmul_swiglu, dot_f32_f16, GgmlType, QuantMatrix, QuantizedActBatch,
 };
 
 const INITIAL_ROPE_POSITIONS: usize = 2048;
@@ -66,7 +66,9 @@ struct LayerWeights {
     bv: Option<Vec<f32>>,
     q_norm: Option<Vec<f32>>,
     k_norm: Option<Vec<f32>>,
+    post_attn_norm: Option<Vec<f32>>,
     ffn_norm: Vec<f32>,
+    post_ffw_norm: Option<Vec<f32>>,
     w_gate: TensorRef,
     w_up: TensorRef,
     w_down: TensorRef,
@@ -129,7 +131,7 @@ impl ScratchBuffers {
     }
 }
 
-/// Unified batched Transformer supporting `qwen2` and `llama` GGUF models.
+/// Unified batched Transformer supporting `qwen2`, `qwen3`, `llama`, and `gemma`/`gemma2`/`gemma3` GGUF models.
 pub struct Transformer {
     gguf: GgufFile,
     pub config: ModelConfig,
@@ -140,6 +142,9 @@ pub struct Transformer {
     rope_inv_freqs: Vec<f64>,
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
+    rope_inv_freqs_swa: Option<Vec<f64>>,
+    rope_cos_swa: Vec<f32>,
+    rope_sin_swa: Vec<f32>,
     rope_table_len: usize,
     rope_neox: bool,
     scratch: ScratchBuffers,
@@ -197,7 +202,20 @@ impl Transformer {
                 None
             };
 
+            let post_attn_norm_name = format!("blk.{l}.post_attention_norm.weight");
+            let post_attn_norm = if gguf.tensor_info(&post_attn_norm_name).is_some() {
+                Some(gguf.tensor_f32(&post_attn_norm_name)?)
+            } else {
+                None
+            };
+
             let ffn_norm = gguf.tensor_f32(&format!("blk.{l}.ffn_norm.weight"))?;
+            let post_ffw_norm_name = format!("blk.{l}.post_ffw_norm.weight");
+            let post_ffw_norm = if gguf.tensor_info(&post_ffw_norm_name).is_some() {
+                Some(gguf.tensor_f32(&post_ffw_norm_name)?)
+            } else {
+                None
+            };
             let w_gate = TensorRef::from_gguf(&gguf, &format!("blk.{l}.ffn_gate.weight"))?;
             let w_up = TensorRef::from_gguf(&gguf, &format!("blk.{l}.ffn_up.weight"))?;
             let w_down = TensorRef::from_gguf(&gguf, &format!("blk.{l}.ffn_down.weight"))?;
@@ -213,7 +231,9 @@ impl Transformer {
                 bv,
                 q_norm,
                 k_norm,
+                post_attn_norm,
                 ffn_norm,
+                post_ffw_norm,
                 w_gate,
                 w_up,
                 w_down,
@@ -227,10 +247,11 @@ impl Transformer {
             None
         };
         let base = config.rope_freq_base as f64;
+        let rope_scale = config.rope_scaling_factor as f64;
         let mut rope_inv_freqs = Vec::with_capacity(rope_half);
         for i in 0..rope_half {
             let exponent = (2 * i) as f64 / config.rope_dim as f64;
-            let mut inv_freq = 1.0 / base.powf(exponent);
+            let mut inv_freq = 1.0 / (base.powf(exponent) * rope_scale);
             if let Some(ref factors) = rope_factors {
                 if let Some(&f) = factors.get(i) {
                     inv_freq /= f as f64;
@@ -239,8 +260,26 @@ impl Transformer {
             rope_inv_freqs.push(inv_freq);
         }
 
-        // Qwen2/Qwen3 use NeoX split-half RoPE pairing; Llama uses interleaved pairing.
-        let rope_neox = matches!(config.arch.as_str(), "qwen2" | "qwen3");
+        let need_swa_rope = config.sliding_window > 0
+            && ((config.rope_freq_base_swa - config.rope_freq_base).abs() > 1e-3
+                || (config.rope_scaling_factor - 1.0).abs() > 1e-6);
+        let rope_inv_freqs_swa = if need_swa_rope {
+            let swa_base = config.rope_freq_base_swa as f64;
+            let mut freqs = Vec::with_capacity(rope_half);
+            for i in 0..rope_half {
+                let exponent = (2 * i) as f64 / config.rope_dim as f64;
+                freqs.push(1.0 / swa_base.powf(exponent));
+            }
+            Some(freqs)
+        } else {
+            None
+        };
+
+        // Qwen2/Qwen3/Gemma use NeoX split-half RoPE pairing; Llama uses interleaved pairing.
+        let rope_neox = matches!(
+            config.arch.as_str(),
+            "qwen2" | "qwen3" | "gemma" | "gemma2" | "gemma3"
+        );
 
         let mut model = Self {
             gguf,
@@ -252,6 +291,9 @@ impl Transformer {
             rope_inv_freqs,
             rope_cos: Vec::new(),
             rope_sin: Vec::new(),
+            rope_inv_freqs_swa,
+            rope_cos_swa: Vec::new(),
+            rope_sin_swa: Vec::new(),
             rope_table_len: 0,
             rope_neox,
             scratch: ScratchBuffers::new(),
@@ -282,6 +324,20 @@ impl Transformer {
                 self.rope_sin.push(angle.sin() as f32);
             }
         }
+        if let Some(ref swa_freqs) = self.rope_inv_freqs_swa {
+            self.rope_cos_swa
+                .reserve((new_len - self.rope_table_len) * rope_half);
+            self.rope_sin_swa
+                .reserve((new_len - self.rope_table_len) * rope_half);
+            for pos in self.rope_table_len..new_len {
+                let p = pos as f64;
+                for &inv_freq in swa_freqs {
+                    let angle = p * inv_freq;
+                    self.rope_cos_swa.push(angle.cos() as f32);
+                    self.rope_sin_swa.push(angle.sin() as f32);
+                }
+            }
+        }
         self.rope_table_len = new_len;
     }
 
@@ -305,7 +361,9 @@ impl Transformer {
         let ffn_dim = self.config.ffn_dim;
         let eps = self.config.rms_norm_eps;
         let heads_per_kv = n_heads / n_kv_heads;
-        let attn_scale = 1.0 / (head_dim as f32).sqrt();
+        let attn_scale = self.config.attn_scale;
+        let attn_softcap = self.config.attn_logit_softcap;
+        let embd_scale = self.config.embd_scale;
         let rope_half = self.rope_inv_freqs.len();
         let can_quantize_acts = hidden_dim.is_multiple_of(32) && ffn_dim.is_multiple_of(32);
 
@@ -317,6 +375,11 @@ impl Transformer {
         let embd_mat = self.token_embd.as_matrix(raw);
         for (b, &tok_id) in tokens.iter().enumerate() {
             embd_mat.dequantize_row(tok_id as usize, &mut self.scratch.hidden[b]);
+            if embd_scale != 1.0 {
+                for v in &mut self.scratch.hidden[b] {
+                    *v *= embd_scale;
+                }
+            }
         }
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -366,7 +429,15 @@ impl Transformer {
                 );
             }
 
-            // Optional per-head QK-Norm (Qwen3), then precomputed RoPE + KV cache write.
+            let layer_swa = self.config.layer_sliding_window(layer_idx);
+            let use_swa_rope = layer_swa > 0 && self.rope_inv_freqs_swa.is_some();
+            let (cos_table, sin_table) = if use_swa_rope {
+                (&self.rope_cos_swa, &self.rope_sin_swa)
+            } else {
+                (&self.rope_cos, &self.rope_sin)
+            };
+
+            // Optional per-head QK-Norm (Qwen3 / Gemma 3), then precomputed RoPE + KV cache write.
             for b in 0..batch {
                 if let Some(ref qn) = layer.q_norm {
                     for h in 0..n_heads {
@@ -389,8 +460,8 @@ impl Transformer {
 
                 let pos = start_pos + b;
                 let rope_off = pos * rope_half;
-                let cos = &self.rope_cos[rope_off..rope_off + rope_half];
-                let sin = &self.rope_sin[rope_off..rope_off + rope_half];
+                let cos = &cos_table[rope_off..rope_off + rope_half];
+                let sin = &sin_table[rope_off..rope_off + rope_half];
 
                 apply_rope(&mut self.scratch.q[b], n_heads, head_dim, cos, sin, self.rope_neox);
                 apply_rope(&mut self.scratch.k[b], n_kv_heads, head_dim, cos, sin, self.rope_neox);
@@ -398,7 +469,7 @@ impl Transformer {
                 kv_cache.write_kv(layer_idx, pos, &self.scratch.k[b], &self.scratch.v[b]);
             }
 
-            // Causal Grouped-Query Attention (f16 KV cache, 0-ULP identical FP order per token).
+            // Causal Grouped-Query Attention (f16 KV cache, optional SWA & logit softcap).
             if batch * n_heads * (start_pos + batch) >= PARALLEL_ATTN_THRESHOLD {
                 struct SendPtrs<T>(Vec<T>);
                 unsafe impl<T> Sync for SendPtrs<T> {}
@@ -417,16 +488,26 @@ impl Transformer {
                     let kv_h = h / heads_per_kv;
                     let pos = start_pos + b;
                     let seq_len = pos + 1;
-                    let mut scores = vec![0.0f32; seq_len];
+                    let t_start = if layer_swa > 0 {
+                        seq_len.saturating_sub(layer_swa)
+                    } else {
+                        0
+                    };
+                    let win_len = seq_len - t_start;
+                    let mut scores = vec![0.0f32; win_len];
                     let qp = &q_ptrs;
                     let op = &out_ptrs;
                     // SAFETY: each `(b, h)` owns a disjoint `head_dim` slice of `attn_out[b]`.
                     unsafe {
                         let q_head = std::slice::from_raw_parts(qp.0[b].add(h * head_dim), head_dim);
                         let mut max_score = f32::NEG_INFINITY;
-                        for (t, score_slot) in scores.iter_mut().enumerate() {
-                            let s =
+                        for (i, score_slot) in scores.iter_mut().enumerate() {
+                            let t = t_start + i;
+                            let mut s =
                                 dot_f32_f16(q_head, kv_ref.key_head(layer_idx, t, kv_h)) * attn_scale;
+                            if attn_softcap > 0.0 {
+                                s = attn_softcap * (s / attn_softcap).tanh();
+                            }
                             *score_slot = s;
                             if s > max_score {
                                 max_score = s;
@@ -444,7 +525,8 @@ impl Transformer {
                         let out_head =
                             std::slice::from_raw_parts_mut(op.0[b].add(h * head_dim), head_dim);
                         out_head.fill(0.0);
-                        for (t, &e) in scores.iter().enumerate() {
+                        for (i, &e) in scores.iter().enumerate() {
+                            let t = t_start + i;
                             let prob = e * inv_sum;
                             axpy_f32_f16(out_head, prob, kv_ref.value_head(layer_idx, t, kv_h));
                         }
@@ -454,16 +536,26 @@ impl Transformer {
                 for b in 0..batch {
                     let pos = start_pos + b;
                     let seq_len = pos + 1;
-                    let scores = &mut self.scratch.scores[..seq_len];
+                    let t_start = if layer_swa > 0 {
+                        seq_len.saturating_sub(layer_swa)
+                    } else {
+                        0
+                    };
+                    let win_len = seq_len - t_start;
+                    let scores = &mut self.scratch.scores[..win_len];
 
                     for h in 0..n_heads {
                         let kv_h = h / heads_per_kv;
                         let q_head = &self.scratch.q[b][h * head_dim..(h + 1) * head_dim];
 
                         let mut max_score = f32::NEG_INFINITY;
-                        for (t, score_slot) in scores.iter_mut().enumerate() {
-                            let s =
+                        for (i, score_slot) in scores.iter_mut().enumerate() {
+                            let t = t_start + i;
+                            let mut s =
                                 dot_f32_f16(q_head, kv_cache.key_head(layer_idx, t, kv_h)) * attn_scale;
+                            if attn_softcap > 0.0 {
+                                s = attn_softcap * (s / attn_softcap).tanh();
+                            }
                             *score_slot = s;
                             if s > max_score {
                                 max_score = s;
@@ -481,7 +573,8 @@ impl Transformer {
                         let out_head =
                             &mut self.scratch.attn_out[b][h * head_dim..(h + 1) * head_dim];
                         out_head.fill(0.0);
-                        for (t, &e) in scores.iter().enumerate() {
+                        for (i, &e) in scores.iter().enumerate() {
+                            let t = t_start + i;
                             let prob = e * inv_sum;
                             axpy_f32_f16(out_head, prob, kv_cache.value_head(layer_idx, t, kv_h));
                         }
@@ -489,7 +582,7 @@ impl Transformer {
                 }
             }
 
-            // Batched O projection + residual add.
+            // Batched O projection + optional post-attention RMSNorm (Gemma 2/3) + residual add.
             {
                 let attn_refs: Vec<&[f32]> = self.scratch.attn_out[..batch]
                     .iter()
@@ -502,6 +595,9 @@ impl Transformer {
                 batched_matmul(&layer.wo.as_matrix(raw), &attn_refs, &mut proj_refs);
             }
             for b in 0..batch {
+                if let Some(ref pn) = layer.post_attn_norm {
+                    rms_norm_inplace(&mut self.scratch.proj_out[b], pn, eps);
+                }
                 add_inplace(&mut self.scratch.hidden[b], &self.scratch.proj_out[b]);
             }
 
@@ -528,13 +624,23 @@ impl Transformer {
                     .iter_mut()
                     .map(|v| v.as_mut_slice())
                     .collect();
-                batched_matmul_swiglu(
-                    &layer.w_gate.as_matrix(raw),
-                    &layer.w_up.as_matrix(raw),
-                    &self.scratch.act_q8,
-                    &norm_refs,
-                    &mut gate_refs,
-                );
+                if self.config.use_geglu {
+                    batched_matmul_geglu(
+                        &layer.w_gate.as_matrix(raw),
+                        &layer.w_up.as_matrix(raw),
+                        &self.scratch.act_q8,
+                        &norm_refs,
+                        &mut gate_refs,
+                    );
+                } else {
+                    batched_matmul_swiglu(
+                        &layer.w_gate.as_matrix(raw),
+                        &layer.w_up.as_matrix(raw),
+                        &self.scratch.act_q8,
+                        &norm_refs,
+                        &mut gate_refs,
+                    );
+                }
             }
 
             {
@@ -549,6 +655,9 @@ impl Transformer {
                 batched_matmul(&layer.w_down.as_matrix(raw), &gate_refs, &mut proj_refs);
             }
             for b in 0..batch {
+                if let Some(ref pn) = layer.post_ffw_norm {
+                    rms_norm_inplace(&mut self.scratch.proj_out[b], pn, eps);
+                }
                 add_inplace(&mut self.scratch.hidden[b], &self.scratch.proj_out[b]);
             }
         }
@@ -572,6 +681,7 @@ impl Transformer {
         let out_mat = self.output.as_matrix(self.gguf.raw_data());
         let vocab_size = out_mat.rows;
 
+        let final_cap = self.config.final_logit_softcap;
         if return_all_logits {
             for b in 0..batch {
                 rms_norm(
@@ -589,6 +699,13 @@ impl Transformer {
             let mut logit_refs: Vec<&mut [f32]> =
                 logits.iter_mut().map(|v| v.as_mut_slice()).collect();
             batched_matmul(&out_mat, &norm_refs, &mut logit_refs);
+            if final_cap > 0.0 {
+                for row in &mut logits {
+                    for v in row {
+                        *v = final_cap * (*v / final_cap).tanh();
+                    }
+                }
+            }
             logits
         } else {
             rms_norm(
@@ -603,6 +720,11 @@ impl Transformer {
                 &[self.scratch.norm_buf[0].as_slice()],
                 &mut [logits.as_mut_slice()],
             );
+            if final_cap > 0.0 {
+                for v in &mut logits {
+                    *v = final_cap * (*v / final_cap).tanh();
+                }
+            }
             vec![logits]
         }
     }

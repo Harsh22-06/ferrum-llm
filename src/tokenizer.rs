@@ -107,10 +107,10 @@ impl Tokenizer {
         };
         let add_bos_token = gguf
             .get_bool("tokenizer.ggml.add_bos_token")
-            .unwrap_or(arch == "llama");
+            .unwrap_or(arch == "llama" || arch.starts_with("gemma"));
         let add_space_prefix = gguf
             .get_bool("tokenizer.ggml.add_space_prefix")
-            .unwrap_or(true);
+            .unwrap_or(!arch.starts_with("gemma"));
         let single_digit_pretok = pre.contains("qwen") || arch == "qwen2" || arch == "qwen3";
 
         let mut tok = Self::from_parts(
@@ -205,6 +205,10 @@ impl Tokenizer {
             "<|start_header_id|>",
             "<|end_header_id|>",
             "<|eot_id|>",
+            "<bos>",
+            "<eos>",
+            "<start_of_turn>",
+            "<end_of_turn>",
             "<think>",
             "</think>",
             "[INST]",
@@ -235,6 +239,8 @@ impl Tokenizer {
             "<|endoftext|>",
             "<|end_of_text|>",
             "<|eot_id|>",
+            "<eos>",
+            "<end_of_turn>",
             "</s>",
         ] {
             if let Some(&id) = token_to_id.get(tag) {
@@ -281,7 +287,7 @@ impl Tokenizer {
 
     #[inline]
     pub fn is_special_token(&self, token_id: u32) -> bool {
-        matches!(self.token_types.get(token_id as usize).copied(), Some(3 | 4))
+        matches!(self.token_types.get(token_id as usize).copied(), Some(3))
     }
 
     /// Encode text into token IDs, matching special tokens literally and applying
@@ -382,35 +388,63 @@ impl Tokenizer {
             return;
         }
 
-        let mut merged = String::new();
-        loop {
-            let mut best_score = f32::NEG_INFINITY;
-            let mut best_idx = usize::MAX;
-            let mut best_id = 0u32;
+        if !self.merge_ranks.is_empty() {
+            // SentencePiece-BPE mode (e.g., Gemma 3 GGUFs carrying `tokenizer.ggml.merges`).
+            loop {
+                let mut best_rank = usize::MAX;
+                let mut best_idx = 0usize;
+                let mut best_merged = 0u32;
 
-            for i in 0..(ids.len() - 1) {
-                let a = &self.vocab[ids[i] as usize];
-                let b = &self.vocab[ids[i + 1] as usize];
-                merged.clear();
-                merged.push_str(a);
-                merged.push_str(b);
-                if let Some(&cand_id) = self.token_to_id.get(&merged) {
-                    let sc = self.scores.get(cand_id as usize).copied().unwrap_or(0.0);
-                    if sc > best_score {
-                        best_score = sc;
-                        best_idx = i;
-                        best_id = cand_id;
+                for i in 0..(ids.len() - 1) {
+                    if let Some(&(rank, merged_id)) = self.merge_ranks.get(&(ids[i], ids[i + 1])) {
+                        if rank < best_rank {
+                            best_rank = rank;
+                            best_idx = i;
+                            best_merged = merged_id;
+                        }
                     }
                 }
-            }
 
-            if best_idx == usize::MAX {
-                break;
+                if best_rank == usize::MAX {
+                    break;
+                }
+                ids[best_idx] = best_merged;
+                ids.remove(best_idx + 1);
+                if ids.len() <= 1 {
+                    break;
+                }
             }
-            ids[best_idx] = best_id;
-            ids.remove(best_idx + 1);
-            if ids.len() <= 1 {
-                break;
+        } else {
+            let mut merged = String::new();
+            loop {
+                let mut best_score = f32::NEG_INFINITY;
+                let mut best_idx = usize::MAX;
+                let mut best_id = 0u32;
+
+                for i in 0..(ids.len() - 1) {
+                    let a = &self.vocab[ids[i] as usize];
+                    let b = &self.vocab[ids[i + 1] as usize];
+                    merged.clear();
+                    merged.push_str(a);
+                    merged.push_str(b);
+                    if let Some(&cand_id) = self.token_to_id.get(&merged) {
+                        let sc = self.scores.get(cand_id as usize).copied().unwrap_or(0.0);
+                        if sc > best_score {
+                            best_score = sc;
+                            best_idx = i;
+                            best_id = cand_id;
+                        }
+                    }
+                }
+
+                if best_idx == usize::MAX {
+                    break;
+                }
+                ids[best_idx] = best_id;
+                ids.remove(best_idx + 1);
+                if ids.len() <= 1 {
+                    break;
+                }
             }
         }
 
@@ -530,7 +564,15 @@ impl Tokenizer {
 
     /// Format a system + user turn using the architecture's standard chat template.
     pub fn format_chat_prompt(&self, arch: &str, system: &str, user: &str) -> String {
-        if arch == "llama" && self.token_to_id.contains_key("<|start_header_id|>") {
+        if arch.starts_with("gemma") || self.token_to_id.contains_key("<start_of_turn>") {
+            if system.is_empty() {
+                format!("<bos><start_of_turn>user\n{user}<end_of_turn>\n<start_of_turn>model\n")
+            } else {
+                format!(
+                    "<bos><start_of_turn>user\n{system}\n\n{user}<end_of_turn>\n<start_of_turn>model\n"
+                )
+            }
+        } else if arch == "llama" && self.token_to_id.contains_key("<|start_header_id|>") {
             format!(
                 "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n{system}<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n{user}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
             )
@@ -551,7 +593,9 @@ impl Tokenizer {
 
     /// Format a subsequent user turn for stateful multi-turn sessions (KV cache already primed).
     pub fn format_followup_turn(&self, arch: &str, user: &str) -> String {
-        if arch == "llama" && self.token_to_id.contains_key("<|start_header_id|>") {
+        if arch.starts_with("gemma") || self.token_to_id.contains_key("<start_of_turn>") {
+            format!("<end_of_turn>\n<start_of_turn>user\n{user}<end_of_turn>\n<start_of_turn>model\n")
+        } else if arch == "llama" && self.token_to_id.contains_key("<|start_header_id|>") {
             format!(
                 "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n{user}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
             )
@@ -567,7 +611,50 @@ impl Tokenizer {
     /// Format a full list of `(role, content)` chat messages using the architecture's template.
     pub fn format_messages(&self, arch: &str, messages: &[(String, String)]) -> String {
         let mut out = String::new();
-        if arch == "llama" && self.token_to_id.contains_key("<|start_header_id|>") {
+        if arch.starts_with("gemma") || self.token_to_id.contains_key("<start_of_turn>") {
+            out.push_str("<bos>");
+            let mut sys_prefix = String::new();
+            let mut first_user = true;
+            for (role, content) in messages {
+                match role.as_str() {
+                    "system" => {
+                        if !sys_prefix.is_empty() {
+                            sys_prefix.push('\n');
+                        }
+                        sys_prefix.push_str(content);
+                    }
+                    "user" => {
+                        out.push_str("<start_of_turn>user\n");
+                        if first_user && !sys_prefix.is_empty() {
+                            out.push_str(&sys_prefix);
+                            out.push_str("\n\n");
+                            sys_prefix.clear();
+                        }
+                        first_user = false;
+                        out.push_str(content);
+                        out.push_str("<end_of_turn>\n");
+                    }
+                    "assistant" | "model" => {
+                        out.push_str("<start_of_turn>model\n");
+                        out.push_str(content);
+                        out.push_str("<end_of_turn>\n");
+                    }
+                    _ => {
+                        out.push_str("<start_of_turn>user\n");
+                        out.push_str(role);
+                        out.push_str(": ");
+                        out.push_str(content);
+                        out.push_str("<end_of_turn>\n");
+                    }
+                }
+            }
+            if !sys_prefix.is_empty() {
+                out.push_str("<start_of_turn>user\n");
+                out.push_str(&sys_prefix);
+                out.push_str("<end_of_turn>\n");
+            }
+            out.push_str("<start_of_turn>model\n");
+        } else if arch == "llama" && self.token_to_id.contains_key("<|start_header_id|>") {
             out.push_str("<|begin_of_text|>");
             for (role, content) in messages {
                 out.push_str("<|start_header_id|>");

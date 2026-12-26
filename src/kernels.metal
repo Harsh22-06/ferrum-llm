@@ -46,6 +46,7 @@ struct EmbedParams {
     uint row_bytes;
     uint dtype;
     uint batch;
+    float scale;
 };
 
 struct RmsNormParams {
@@ -80,7 +81,14 @@ struct AttnParams {
     uint start_pos;
     uint layer_off;
     uint batch;
+    uint window_size;
     float scale;
+    float softcap;
+};
+
+struct SoftcapParams {
+    uint count;
+    float cap;
 };
 
 struct ElemParams {
@@ -250,6 +258,12 @@ kernel void embed_lookup(
         default:
             break;
     }
+    if (p.scale != 1.0f) {
+        threadgroup_barrier(mem_flags::mem_device);
+        for (uint i = tid; i < p.hidden_dim; i += 256u) {
+            dst[i] *= p.scale;
+        }
+    }
 }
 
 // ============================================================================
@@ -371,6 +385,62 @@ kernel void rms_norm_f16(
     } else {
         for (uint i = tid; i < p.dim; i += 256u) {
             ob[i] = half(xb[i] * scale * w[i]);
+        }
+    }
+}
+
+kernel void rms_norm_inplace(
+    device float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    constant RmsNormParams &p [[buffer(2)]],
+    uint b [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float shared_sum[8];
+    device float *xb = x + ulong(b) * ulong(p.dim);
+
+    float sum_sq = 0.0f;
+    if ((p.dim & 3u) == 0u) {
+        uint dim4 = p.dim >> 2;
+        device const float4 *xb4 = (device const float4 *)xb;
+        for (uint i = tid; i < dim4; i += 256u) {
+            float4 v = xb4[i];
+            sum_sq += dot(v, v);
+        }
+    } else {
+        for (uint i = tid; i < p.dim; i += 256u) {
+            float v = xb[i];
+            sum_sq += v * v;
+        }
+    }
+    sum_sq = simd_sum(sum_sq);
+    if (lane == 0u) {
+        shared_sum[simd_id] = sum_sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        float val = (lane < 8u) ? shared_sum[lane] : 0.0f;
+        float total = simd_sum(val);
+        if (lane == 0u) {
+            shared_sum[0] = rsqrt(total / float(p.dim) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float scale = shared_sum[0];
+    if ((p.dim & 3u) == 0u) {
+        uint dim4 = p.dim >> 2;
+        device float4 *xb4 = (device float4 *)xb;
+        device const float4 *wb4 = (device const float4 *)w;
+        for (uint i = tid; i < dim4; i += 256u) {
+            xb4[i] = xb4[i] * scale * wb4[i];
+        }
+    } else {
+        for (uint i = tid; i < p.dim; i += 256u) {
+            xb[i] = xb[i] * scale * w[i];
         }
     }
 }
@@ -1980,8 +2050,9 @@ kernel void gqa_causal_attention(
 
     float m_s = 0.0f;
     float l_s = 0.0f;
+    uint t_start = (p.window_size > 0u && seq_len > p.window_size) ? (seq_len - p.window_size) : 0u;
 
-    for (uint t = simd_id; t < seq_len; t += 8u) {
+    for (uint t = t_start + simd_id; t < seq_len; t += 8u) {
         ulong row_off4 = kv_base4 + ulong(t) * ulong(kv_dim4);
         device const half4 *kh4 = kc4 + row_off4;
         device const half4 *vh4 = vc4 + row_off4;
@@ -1994,6 +2065,9 @@ kernel void gqa_causal_attention(
             }
         }
         float score = simd_sum(dt) * p.scale;
+        if (p.softcap > 0.0f) {
+            score = p.softcap * tanh(clamp(score / p.softcap, -10.0f, 10.0f));
+        }
 
         if (l_s == 0.0f) {
             m_s = score;
@@ -2116,8 +2190,15 @@ kernel void gqa_causal_attention_prefill(
     float l_s = 0.0f;
     uint tid = simd_id * 32u + lane;
     uint tile_elems4 = 32u * d4_cnt;
+    uint min_kv_tg = (p.window_size > 0u && (p.start_pos + b0 + 1u) > p.window_size)
+        ? (p.start_pos + b0 + 1u - p.window_size)
+        : 0u;
+    uint kv_start = (min_kv_tg / 32u) * 32u;
+    uint t_start_q = (p.window_size > 0u && (pos + 1u) > p.window_size)
+        ? (pos + 1u - p.window_size)
+        : 0u;
 
-    for (uint kv0 = 0u; kv0 <= max_pos_tg; kv0 += 32u) {
+    for (uint kv0 = kv_start; kv0 <= max_pos_tg; kv0 += 32u) {
         for (uint idx = tid; idx < tile_elems4; idx += 256u) {
             uint row = idx / d4_cnt;
             uint d4 = idx % d4_cnt;
@@ -2133,12 +2214,16 @@ kernel void gqa_causal_attention_prefill(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (valid_q && kv0 <= pos) {
+        if (valid_q && kv0 <= pos && (kv0 + 32u) > t_start_q) {
+            uint t_beg = (t_start_q > kv0) ? (t_start_q - kv0) : 0u;
             uint t_end = min(32u, pos + 1u - kv0);
-            for (uint t = 0u; t < t_end; ++t) {
+            for (uint t = t_beg; t < t_end; ++t) {
                 uint base4 = t * 32u;
                 float dt = (lane < d4_cnt) ? dot(q_reg, float4(sh_k4[base4 + lane])) : 0.0f;
                 float score = simd_sum(dt) * p.scale;
+                if (p.softcap > 0.0f) {
+                    score = p.softcap * tanh(clamp(score / p.softcap, -10.0f, 10.0f));
+                }
                 if (l_s == 0.0f) {
                     m_s = score;
                     l_s = 1.0f;
@@ -2226,6 +2311,56 @@ kernel void cast_f32_to_f16_v4(
 ) {
     if (tid >= p.count) return;
     dst[tid] = half4(src[tid]);
+}
+
+kernel void geglu_mul(
+    device float *gate [[buffer(0)]],
+    device const float *up [[buffer(1)]],
+    constant ElemParams &p [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid >= p.count) return;
+    float g = gate[tid];
+    float t = clamp(0.79788456f * fma(0.044715f, g * g * g, g), -10.0f, 10.0f);
+    float gelu = 0.5f * g * (1.0f + tanh(t));
+    gate[tid] = gelu * up[tid];
+}
+
+kernel void geglu_mul_v4(
+    device float4 *gate [[buffer(0)]],
+    device const float4 *up [[buffer(1)]],
+    constant ElemParams &p [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid >= p.count) return;
+    float4 g = gate[tid];
+    float4 t = clamp(0.79788456f * fma(0.044715f, g * g * g, g), -10.0f, 10.0f);
+    float4 gelu = 0.5f * g * (1.0f + tanh(t));
+    gate[tid] = gelu * up[tid];
+}
+
+kernel void geglu_mul_f16_v4(
+    device const float4 *gate [[buffer(0)]],
+    device const float4 *up [[buffer(1)]],
+    device half4 *out [[buffer(2)]],
+    constant ElemParams &p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid >= p.count) return;
+    float4 g = gate[tid];
+    float4 t = clamp(0.79788456f * fma(0.044715f, g * g * g, g), -10.0f, 10.0f);
+    float4 gelu = 0.5f * g * (1.0f + tanh(t));
+    out[tid] = half4(gelu * up[tid]);
+}
+
+kernel void logit_softcap(
+    device float *logits [[buffer(0)]],
+    constant SoftcapParams &p [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid >= p.count) return;
+    float v = logits[tid];
+    logits[tid] = p.cap * tanh(clamp(v / p.cap, -10.0f, 10.0f));
 }
 
 kernel void add_residual(
