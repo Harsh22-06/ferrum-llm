@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::engine::{Engine, GenerationConfig, GenerationMode, SamplingParams, Telemetry};
+use crate::engine::{ContentPart, Engine, GenerationConfig, GenerationMode, SamplingParams, Telemetry};
 
 const WEB_UI_HTML: &str = include_str!("web_ui.html");
 const DEFAULT_RACE_PROMPT: &str = "Refactor the following Rust struct and impl by adding a `tenant_id: u64` field to `MetricsWindow`, accepting `tenant_id` in `new`, and keeping all existing fields, methods, and logic intact:\n\n```rust\npub struct MetricsWindow {\n    pub window_id: u64,\n    pub request_count: u64,\n    pub error_count: u64,\n    pub latency_sum_ms: f64,\n    pub max_latency_ms: f64,\n}\n\nimpl MetricsWindow {\n    pub fn new(window_id: u64) -> Self {\n        Self {\n            window_id,\n            request_count: 0,\n            error_count: 0,\n            latency_sum_ms: 0.0,\n            max_latency_ms: 0.0,\n        }\n    }\n\n    pub fn record(&mut self, latency_ms: f64, is_error: bool) {\n        self.request_count += 1;\n        if is_error {\n            self.error_count += 1;\n        }\n        self.latency_sum_ms += latency_ms;\n        if latency_ms > self.max_latency_ms {\n            self.max_latency_ms = latency_ms;\n        }\n    }\n}\n```";
@@ -109,12 +109,17 @@ fn handle_connection(
                 GenerationMode::Vanilla => "vanilla",
                 GenerationMode::Spec => "spec",
             };
+            let mmproj_json = match engine.mmproj_name() {
+                Some(name) => format!(r#""{}""#, json_escape(name)),
+                None => "null".to_string(),
+            };
             let payload = format!(
-                r#"{{"status":"ok","model":"{}","arch":"{}","device":"{}","is_metal":{},"max_ctx":{},"kv_used":{},"n_layers":{},"hidden_dim":{},"vocab_size":{},"sam_states":{},"default_mode":"{mode_str}","default_max_draft":{max_draft_len}}}"#,
+                r#"{{"status":"ok","model":"{}","arch":"{}","device":"{}","is_metal":{},"has_vision":{},"mmproj":{mmproj_json},"max_ctx":{},"kv_used":{},"n_layers":{},"hidden_dim":{},"vocab_size":{},"sam_states":{},"default_mode":"{mode_str}","default_max_draft":{max_draft_len}}}"#,
                 json_escape(model_name),
                 json_escape(arch),
                 json_escape(engine.device_name()),
                 engine.is_metal(),
+                engine.has_vision(),
                 engine.max_ctx(),
                 engine.kv_len(),
                 cfg.n_layers,
@@ -289,8 +294,8 @@ fn handle_chat_completions(
         }
     };
 
-    let messages = match extract_messages(&json) {
-        Ok(m) if !m.is_empty() => m,
+    let (rich_messages, has_images) = match extract_rich_messages(&json) {
+        Ok((m, hi)) if !m.is_empty() => (m, hi),
         Ok(_) => {
             return write_json_response(
                 stream,
@@ -306,6 +311,14 @@ fn handle_chat_completions(
             );
         }
     };
+
+    if has_images && !engine.has_vision() {
+        return write_json_response(
+            stream,
+            "400 Bad Request",
+            r#"{"error":{"message":"image input requires a compatible Gemma-3 mmproj vision projector"}}"#,
+        );
+    }
 
     let max_tokens = json
         .get_number("max_tokens")
@@ -335,23 +348,57 @@ fn handle_chat_completions(
         _ => default_mode,
     };
 
-    let formatted = engine.tokenizer.format_messages(arch, &messages);
-    let prompt_tokens = engine.tokenizer.encode(&formatted, true);
     let max_ctx = engine.max_ctx();
-    if prompt_tokens.len() >= max_ctx {
+    let multimodal_segments = if has_images {
+        match engine.build_multimodal_segments(arch, &rich_messages) {
+            Ok(segs) => Some(segs),
+            Err(e) => {
+                return write_json_response(
+                    stream,
+                    "400 Bad Request",
+                    &format!(r#"{{"error":{{"message":"{}"}}}}"#, json_escape(&e)),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let (prompt_tokens, prompt_len) = if let Some(ref segs) = multimodal_segments {
+        let len: usize = segs.iter().map(|s| s.len()).sum();
+        (Vec::new(), len)
+    } else {
+        let text_messages: Vec<(String, String)> = rich_messages
+            .iter()
+            .map(|(role, parts)| {
+                let mut combined = String::new();
+                for p in parts {
+                    if let ContentPart::Text(t) = p {
+                        combined.push_str(t);
+                    }
+                }
+                (role.clone(), combined)
+            })
+            .collect();
+        let formatted = engine.tokenizer.format_messages(arch, &text_messages);
+        let toks = engine.tokenizer.encode(&formatted, true);
+        let len = toks.len();
+        (toks, len)
+    };
+
+    if prompt_len >= max_ctx {
         return write_json_response(
             stream,
             "400 Bad Request",
             &format!(
-                r#"{{"error":{{"message":"prompt length ({}) exceeds context window ({max_ctx})"}}}}"#,
-                prompt_tokens.len()
+                r#"{{"error":{{"message":"prompt length ({prompt_len}) exceeds context window ({max_ctx})"}}}}"#
             ),
         );
     }
 
     let cfg = GenerationConfig {
         mode,
-        max_new_tokens: max_tokens.min(max_ctx.saturating_sub(prompt_tokens.len())),
+        max_new_tokens: max_tokens.min(max_ctx.saturating_sub(prompt_len)),
         min_match_len: req_min_match,
         max_draft_len: req_max_draft,
         sampling: SamplingParams {
@@ -376,7 +423,7 @@ fn handle_chat_completions(
         let _ = stream.flush();
 
         let mut client_ok = true;
-        let out = engine.generate_with_prefix_cache_events(&prompt_tokens, &cfg, |ev| {
+        let mut emit_event = |ev: crate::engine::StreamEvent<'_>| {
             if !client_ok {
                 return false;
             }
@@ -400,7 +447,12 @@ fn handle_chat_completions(
                 return false;
             }
             true
-        });
+        };
+        let out = if let Some(ref segs) = multimodal_segments {
+            engine.generate_multimodal_events(segs, &cfg, &mut emit_event)
+        } else {
+            engine.generate_with_prefix_cache_events(&prompt_tokens, &cfg, &mut emit_event)
+        };
 
         let finish_reason = if out.tokens.len() >= cfg.max_new_tokens {
             "length"
@@ -430,7 +482,11 @@ fn handle_chat_completions(
         );
         Ok(())
     } else {
-        let out = engine.generate_with_prefix_cache_streaming(&prompt_tokens, &cfg, |_| {});
+        let out = if let Some(ref segs) = multimodal_segments {
+            engine.generate_multimodal_events(segs, &cfg, |_| true)
+        } else {
+            engine.generate_with_prefix_cache_streaming(&prompt_tokens, &cfg, |_| {})
+        };
         let finish_reason = if out.tokens.len() >= cfg.max_new_tokens {
             "length"
         } else {
@@ -604,31 +660,125 @@ impl JsonVal {
     }
 }
 
+type RichMessages = Vec<(String, Vec<ContentPart>)>;
+
+#[cfg(test)]
 fn extract_messages(root: &JsonVal) -> Result<Vec<(String, String)>, String> {
+    let (rich, _) = extract_rich_messages(root)?;
+    Ok(rich
+        .into_iter()
+        .map(|(role, parts)| {
+            let mut combined = String::new();
+            for p in parts {
+                if let ContentPart::Text(t) = p {
+                    combined.push_str(&t);
+                }
+            }
+            (role, combined)
+        })
+        .collect())
+}
+
+fn extract_rich_messages(root: &JsonVal) -> Result<(RichMessages, bool), String> {
     let Some(JsonVal::Array(items)) = root.get("messages") else {
         return Err("missing 'messages' array".to_string());
     };
     let mut out = Vec::with_capacity(items.len());
+    let mut has_images = false;
     for item in items {
         let role = item
             .get_str("role")
             .ok_or_else(|| "each message must have a string 'role'".to_string())?
             .to_string();
-        let content = match item.get("content") {
-            Some(JsonVal::Str(s)) => s.clone(),
+        let mut parts_out = Vec::new();
+        match item.get("content") {
+            Some(JsonVal::Str(s)) => parts_out.push(ContentPart::Text(s.clone())),
             Some(JsonVal::Array(parts)) => {
-                // Support OpenAI multimodal content array by concatenating text parts.
-                let mut combined = String::new();
                 for part in parts {
-                    if let Some(txt) = part.get_str("text") {
-                        combined.push_str(txt);
+                    let ptype = part.get_str("type").unwrap_or("text");
+                    if ptype == "image_url" {
+                        let url = part
+                            .get("image_url")
+                            .and_then(|o| o.get_str("url"))
+                            .ok_or_else(|| "image_url part missing 'image_url.url'".to_string())?;
+                        let bytes = parse_data_uri_image(url)?;
+                        has_images = true;
+                        parts_out.push(ContentPart::ImageBytes(bytes));
+                    } else if let Some(txt) = part.get_str("text") {
+                        parts_out.push(ContentPart::Text(txt.to_string()));
                     }
                 }
-                combined
             }
-            _ => String::new(),
+            _ => parts_out.push(ContentPart::Text(String::new())),
         };
-        out.push((role, content));
+        out.push((role, parts_out));
+    }
+    Ok((out, has_images))
+}
+
+fn parse_data_uri_image(url: &str) -> Result<Vec<u8>, String> {
+    let rest = url
+        .strip_prefix("data:")
+        .ok_or_else(|| "only data:image/...;base64,... URIs are supported".to_string())?;
+    let (meta, b64) = rest
+        .split_once(',')
+        .ok_or_else(|| "malformed data URI (missing comma)".to_string())?;
+    if !meta.starts_with("image/") || !meta.contains(";base64") {
+        return Err(format!("unsupported image data URI header: '{meta}'"));
+    }
+    decode_base64(b64)
+}
+
+/// Zero-dependency RFC 4648 base64 decoder ignoring ASCII whitespace.
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut buf = [0u8; 4];
+    let mut count = 0usize;
+
+    let val_of = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+
+    for &b in input.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            buf[count] = 255;
+            count += 1;
+        } else if let Some(v) = val_of(b) {
+            buf[count] = v;
+            count += 1;
+        } else {
+            return Err(format!("invalid base64 byte: 0x{b:02x}"));
+        }
+        if count == 4 {
+            let a = buf[0];
+            let b = buf[1];
+            let c = buf[2];
+            let d = buf[3];
+            if a == 255 || b == 255 {
+                return Err("invalid base64 padding".to_string());
+            }
+            out.push((a << 2) | (b >> 4));
+            if c != 255 {
+                out.push((b << 4) | (c >> 2));
+                if d != 255 {
+                    out.push((c << 6) | d);
+                }
+            }
+            count = 0;
+        }
+    }
+    if count != 0 {
+        return Err("truncated base64 input".to_string());
     }
     Ok(out)
 }
@@ -903,5 +1053,42 @@ mod tests {
             "target_correction"
         );
         assert_eq!(crate::engine::TokenOrigin::Bonus.as_str(), "bonus");
+    }
+
+    #[test]
+    fn base64_and_multimodal_message_parsing() {
+        assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(decode_base64("Zm9v\nYmFy").unwrap(), b"foobar");
+        assert_eq!(decode_base64("AQID").unwrap(), &[1, 2, 3]);
+        assert_eq!(
+            parse_data_uri_image("data:image/png;base64,aGVsbG8=").unwrap(),
+            b"hello"
+        );
+        assert!(parse_data_uri_image("https://example.com/img.png").is_err());
+
+        let raw = r#"{
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AQID"}},
+                        {"type": "text", "text": "What is this?"}
+                    ]
+                }
+            ]
+        }"#;
+        let val = parse_json(raw).unwrap();
+        let (msgs, has_images) = extract_rich_messages(&val).unwrap();
+        assert!(has_images);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].1.len(), 2);
+        match &msgs[0].1[0] {
+            ContentPart::ImageBytes(b) => assert_eq!(b, &[1, 2, 3]),
+            _ => panic!("expected image bytes"),
+        }
+        match &msgs[0].1[1] {
+            ContentPart::Text(t) => assert_eq!(t, "What is this?"),
+            _ => panic!("expected text"),
+        }
     }
 }

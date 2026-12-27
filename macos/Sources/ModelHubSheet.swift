@@ -10,6 +10,25 @@ struct RecommendedModel: Identifiable {
     let sizeLabel: String
     let filename: String
     let url: String
+    let isProjector: Bool
+
+    init(
+        title: String,
+        arch: String,
+        quant: String,
+        sizeLabel: String,
+        filename: String,
+        url: String,
+        isProjector: Bool = false
+    ) {
+        self.title = title
+        self.arch = arch
+        self.quant = quant
+        self.sizeLabel = sizeLabel
+        self.filename = filename
+        self.url = url
+        self.isProjector = isProjector
+    }
 }
 
 private let recommendedCatalog: [RecommendedModel] = [
@@ -52,6 +71,15 @@ private let recommendedCatalog: [RecommendedModel] = [
         sizeLabel: "2.4 GB",
         filename: "gemma-3-4b-it-q4_k_m.gguf",
         url: "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf"
+    ),
+    RecommendedModel(
+        title: "Gemma-3-4B Vision Projector (mmproj)",
+        arch: "gemma3",
+        quant: "F16",
+        sizeLabel: "811 MB",
+        filename: "gemma-3-4b-it-mmproj-f16.gguf",
+        url: "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/mmproj-F16.gguf",
+        isProjector: true
     ),
     RecommendedModel(
         title: "Qwen2.5-Coder-3B-Instruct",
@@ -662,21 +690,55 @@ struct ModelHubSheet: View {
         ScrollView {
             VStack(spacing: 8) {
                 ForEach(recommendedCatalog) { item in
-                    let existing = client.models.first { $0.name.lowercased() == item.filename.lowercased() }
+                    let projectorURL = client.modelsDirectory.appendingPathComponent(item.filename)
+                    let projectorExists = item.isProjector && FileManager.default.fileExists(atPath: projectorURL.path)
+                    let existing = item.isProjector
+                        ? nil
+                        : client.models.first { $0.name.lowercased() == item.filename.lowercased() }
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title)
-                                .font(.system(size: 13, weight: .medium))
+                            HStack(spacing: 6) {
+                                Text(item.title)
+                                    .font(.system(size: 13, weight: .medium))
+                                if item.isProjector || item.filename.lowercased().contains("gemma-3-4b") {
+                                    Image(systemName: "eye")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(Color(red: 0.28, green: 0.85, blue: 0.62))
+                                        .help("Vision capable")
+                                }
+                                if item.arch == "qwen3" {
+                                    Image(systemName: "brain")
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundStyle(Color(red: 0.68, green: 0.62, blue: 0.98))
+                                        .help("Reasoning / thinking mode")
+                                }
+                                if item.filename.lowercased().contains("coder") {
+                                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(Color(red: 0.38, green: 0.78, blue: 0.98))
+                                        .help("Code-specialized")
+                                }
+                            }
                             HStack(spacing: 6) {
                                 tagPill(item.arch)
                                 tagPill(item.quant)
+                                if item.isProjector {
+                                    tagPill("vision")
+                                }
                                 Text(item.sizeLabel)
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundStyle(.secondary)
                             }
                         }
                         Spacer()
-                        if let existing {
+                        if projectorExists {
+                            Text("Vision Ready")
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Color(red: 0.28, green: 0.85, blue: 0.62))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color(red: 0.16, green: 0.78, blue: 0.56).opacity(0.14), in: Capsule())
+                        } else if let existing {
                             Button("Load") {
                                 client.switchModel(to: existing)
                                 dismiss()
@@ -691,6 +753,10 @@ struct ModelHubSheet: View {
                                     to: client.modelsDirectory
                                 ) {
                                     client.discoverModels()
+                                    if item.isProjector,
+                                       client.selectedModel?.name.lowercased().contains("gemma-3-4b") == true {
+                                        client.restartCurrentModel()
+                                    }
                                 }
                             }
                             .disabled(downloader.isDownloading)

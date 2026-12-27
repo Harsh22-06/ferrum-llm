@@ -2,6 +2,7 @@
 mod imp {
     use std::ffi::{c_char, c_void, CStr, CString};
     use std::ptr;
+    use std::sync::Arc;
 
     use crate::gguf::{GgufFile, ModelConfig};
     use crate::quant::GgmlType;
@@ -73,6 +74,47 @@ mod imp {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> i32;
+        fn ferrum_decode_image_rgb_f32(
+            bytes: *const u8,
+            len: usize,
+            target_w: u32,
+            target_h: u32,
+            mean3: *const f32,
+            std3: *const f32,
+            out_chw: *mut f32,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> i32;
+    }
+
+    /// Decode PNG/JPEG/WebP/HEIC/TIFF/GIF bytes via macOS ImageIO + CoreGraphics into
+    /// planar CHW normalized f32 `[3, target_h, target_w]`.
+    pub fn decode_image_rgb_f32(
+        bytes: &[u8],
+        target_w: u32,
+        target_h: u32,
+        mean: [f32; 3],
+        std: [f32; 3],
+    ) -> Result<Vec<f32>, String> {
+        let mut out = vec![0.0f32; 3 * target_w as usize * target_h as usize];
+        let mut err_buf = [0 as c_char; ERR_BUF_LEN];
+        let rc = unsafe {
+            ferrum_decode_image_rgb_f32(
+                bytes.as_ptr(),
+                bytes.len(),
+                target_w,
+                target_h,
+                mean.as_ptr(),
+                std.as_ptr(),
+                out.as_mut_ptr(),
+                err_buf.as_mut_ptr(),
+                ERR_BUF_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(read_c_err(&err_buf));
+        }
+        Ok(out)
     }
 
     fn read_c_err(buf: &[c_char]) -> String {
@@ -88,8 +130,9 @@ mod imp {
         pub has_tensor: bool,
     }
 
-    // SAFETY: Metal device, command queue, and compiled library are thread-safe to move across threads.
+    // SAFETY: Metal device, command queue, and compiled library are thread-safe to share/move across threads.
     unsafe impl Send for MetalContext {}
+    unsafe impl Sync for MetalContext {}
 
     impl MetalContext {
         pub fn new() -> Result<Self, String> {
@@ -119,8 +162,10 @@ mod imp {
             if ptr.is_null() {
                 return Err(format!("Metal buffer allocation failed ({size_bytes} bytes)"));
             }
+            let contents = unsafe { ferrum_metal_buffer_contents(ptr) };
             Ok(MetalBuffer {
                 ptr,
+                contents,
                 len: size_bytes,
             })
         }
@@ -141,8 +186,10 @@ mod imp {
                     data.len()
                 ));
             }
+            let contents = ferrum_metal_buffer_contents(ptr);
             Ok(MetalBuffer {
                 ptr,
+                contents,
                 len: data.len(),
             })
         }
@@ -221,6 +268,7 @@ mod imp {
 
     pub struct MetalBuffer {
         ptr: *mut c_void,
+        contents: *mut c_void,
         len: usize,
     }
 
@@ -235,17 +283,15 @@ mod imp {
         #[inline]
         pub fn as_mut_slice<T: Copy>(&mut self, count: usize) -> &mut [T] {
             assert!(count * std::mem::size_of::<T>() <= self.len);
-            let p = unsafe { ferrum_metal_buffer_contents(self.ptr) } as *mut T;
-            assert!(!p.is_null());
-            unsafe { std::slice::from_raw_parts_mut(p, count) }
+            assert!(!self.contents.is_null());
+            unsafe { std::slice::from_raw_parts_mut(self.contents as *mut T, count) }
         }
 
         #[inline]
         pub fn as_slice<T: Copy>(&self, count: usize) -> &[T] {
             assert!(count * std::mem::size_of::<T>() <= self.len);
-            let p = unsafe { ferrum_metal_buffer_contents(self.ptr) } as *const T;
-            assert!(!p.is_null());
-            unsafe { std::slice::from_raw_parts(p, count) }
+            assert!(!self.contents.is_null());
+            unsafe { std::slice::from_raw_parts(self.contents as *const T, count) }
         }
 
         pub fn write_slice<T: Copy>(&mut self, data: &[T]) {
@@ -379,6 +425,22 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct QkvMatmulParams {
+        q_rows: u32,
+        k_rows: u32,
+        v_rows: u32,
+        cols: u32,
+        batch: u32,
+        has_bq: u32,
+        has_bk: u32,
+        has_bv: u32,
+        bq_f32_off: u32,
+        bk_f32_off: u32,
+        bv_f32_off: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct AttnParams {
         n_heads: u32,
         n_kv_heads: u32,
@@ -390,6 +452,7 @@ mod imp {
         window_size: u32,
         scale: f32,
         softcap: f32,
+        bidir_end: u32,
     }
 
     #[repr(C)]
@@ -414,23 +477,43 @@ mod imp {
     struct MatmulPipelines {
         q4_0: MetalPipeline,
         q4_0_b1: MetalPipeline,
+        q4_0_qkv_b1: MetalPipeline,
+        q4_0_qkv: MetalPipeline,
         q4_0_swiglu_b1: MetalPipeline,
+        q4_0_swiglu: MetalPipeline,
+        q4_0_geglu_b1: MetalPipeline,
+        q4_0_geglu: MetalPipeline,
         q4_0_mm: MetalPipeline,
         q8_0: MetalPipeline,
         q8_0_b1: MetalPipeline,
+        q8_0_qkv_b1: MetalPipeline,
+        q8_0_qkv: MetalPipeline,
         q8_0_swiglu_b1: MetalPipeline,
+        q8_0_swiglu: MetalPipeline,
+        q8_0_geglu_b1: MetalPipeline,
+        q8_0_geglu: MetalPipeline,
         q8_0_mm: MetalPipeline,
         q5_0: MetalPipeline,
         q5_0_mm: MetalPipeline,
         q4_k: MetalPipeline,
         q4_k_b1: MetalPipeline,
+        q4_k_qkv_b1: MetalPipeline,
+        q4_k_qkv: MetalPipeline,
         q4_k_swiglu_b1: MetalPipeline,
+        q4_k_swiglu: MetalPipeline,
+        q4_k_geglu_b1: MetalPipeline,
+        q4_k_geglu: MetalPipeline,
         q4_k_mm: MetalPipeline,
         q5_k: MetalPipeline,
         q5_k_mm: MetalPipeline,
         q6_k: MetalPipeline,
         q6_k_b1: MetalPipeline,
+        q6_k_qkv_b1: MetalPipeline,
+        q6_k_qkv: MetalPipeline,
         q6_k_swiglu_b1: MetalPipeline,
+        q6_k_swiglu: MetalPipeline,
+        q6_k_geglu_b1: MetalPipeline,
+        q6_k_geglu: MetalPipeline,
         q6_k_mm: MetalPipeline,
         f16: MetalPipeline,
         f16_mm: MetalPipeline,
@@ -445,23 +528,43 @@ mod imp {
             Ok(Self {
                 q4_0: ctx.pipeline_safe("matmul_q4_0")?,
                 q4_0_b1: ctx.pipeline_safe("matmul_q4_0_b1")?,
+                q4_0_qkv_b1: ctx.pipeline_safe("matmul_qkv_q4_0_b1")?,
+                q4_0_qkv: ctx.pipeline_safe("matmul_qkv_q4_0")?,
                 q4_0_swiglu_b1: ctx.pipeline_safe("matmul_swiglu_q4_0_b1")?,
+                q4_0_swiglu: ctx.pipeline_safe("matmul_swiglu_q4_0")?,
+                q4_0_geglu_b1: ctx.pipeline_safe("matmul_geglu_q4_0_b1")?,
+                q4_0_geglu: ctx.pipeline_safe("matmul_geglu_q4_0")?,
                 q4_0_mm: ctx.pipeline("matmul_mm_q4_0")?,
                 q8_0: ctx.pipeline_safe("matmul_q8_0")?,
                 q8_0_b1: ctx.pipeline_safe("matmul_q8_0_b1")?,
+                q8_0_qkv_b1: ctx.pipeline_safe("matmul_qkv_q8_0_b1")?,
+                q8_0_qkv: ctx.pipeline_safe("matmul_qkv_q8_0")?,
                 q8_0_swiglu_b1: ctx.pipeline_safe("matmul_swiglu_q8_0_b1")?,
+                q8_0_swiglu: ctx.pipeline_safe("matmul_swiglu_q8_0")?,
+                q8_0_geglu_b1: ctx.pipeline_safe("matmul_geglu_q8_0_b1")?,
+                q8_0_geglu: ctx.pipeline_safe("matmul_geglu_q8_0")?,
                 q8_0_mm: ctx.pipeline("matmul_mm_q8_0")?,
                 q5_0: ctx.pipeline_safe("matmul_q5_0")?,
                 q5_0_mm: ctx.pipeline("matmul_mm_q5_0")?,
                 q4_k: ctx.pipeline_safe("matmul_q4_k")?,
                 q4_k_b1: ctx.pipeline_safe("matmul_q4_k_b1")?,
+                q4_k_qkv_b1: ctx.pipeline_safe("matmul_qkv_q4_k_b1")?,
+                q4_k_qkv: ctx.pipeline_safe("matmul_qkv_q4_k")?,
                 q4_k_swiglu_b1: ctx.pipeline_safe("matmul_swiglu_q4_k_b1")?,
+                q4_k_swiglu: ctx.pipeline_safe("matmul_swiglu_q4_k")?,
+                q4_k_geglu_b1: ctx.pipeline_safe("matmul_geglu_q4_k_b1")?,
+                q4_k_geglu: ctx.pipeline_safe("matmul_geglu_q4_k")?,
                 q4_k_mm: ctx.pipeline("matmul_mm_q4_k")?,
                 q5_k: ctx.pipeline_safe("matmul_q5_k")?,
                 q5_k_mm: ctx.pipeline("matmul_mm_q5_k")?,
                 q6_k: ctx.pipeline_safe("matmul_q6_k")?,
                 q6_k_b1: ctx.pipeline_safe("matmul_q6_k_b1")?,
+                q6_k_qkv_b1: ctx.pipeline_safe("matmul_qkv_q6_k_b1")?,
+                q6_k_qkv: ctx.pipeline_safe("matmul_qkv_q6_k")?,
                 q6_k_swiglu_b1: ctx.pipeline_safe("matmul_swiglu_q6_k_b1")?,
+                q6_k_swiglu: ctx.pipeline_safe("matmul_swiglu_q6_k")?,
+                q6_k_geglu_b1: ctx.pipeline_safe("matmul_geglu_q6_k_b1")?,
+                q6_k_geglu: ctx.pipeline_safe("matmul_geglu_q6_k")?,
                 q6_k_mm: ctx.pipeline("matmul_mm_q6_k")?,
                 f16: ctx.pipeline_safe("matmul_f16")?,
                 f16_mm: ctx.pipeline("matmul_mm_f16")?,
@@ -470,6 +573,14 @@ mod imp {
                 f32_p: ctx.pipeline_safe("matmul_f32")?,
                 f32_mm: ctx.pipeline("matmul_mm_f32")?,
             })
+        }
+
+        #[inline]
+        fn uses_8row_verify(dtype: GgmlType) -> bool {
+            matches!(
+                dtype,
+                GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q6_K
+            )
         }
 
         fn for_dtype(&self, dtype: GgmlType) -> &MetalPipeline {
@@ -496,12 +607,62 @@ mod imp {
             }
         }
 
+        fn for_dtype_qkv_b1(&self, dtype: GgmlType) -> Option<&MetalPipeline> {
+            match dtype {
+                GgmlType::Q4_0 => Some(&self.q4_0_qkv_b1),
+                GgmlType::Q8_0 => Some(&self.q8_0_qkv_b1),
+                GgmlType::Q4_K => Some(&self.q4_k_qkv_b1),
+                GgmlType::Q6_K => Some(&self.q6_k_qkv_b1),
+                _ => None,
+            }
+        }
+
+        fn for_dtype_qkv(&self, dtype: GgmlType) -> Option<&MetalPipeline> {
+            match dtype {
+                GgmlType::Q4_0 => Some(&self.q4_0_qkv),
+                GgmlType::Q8_0 => Some(&self.q8_0_qkv),
+                GgmlType::Q4_K => Some(&self.q4_k_qkv),
+                GgmlType::Q6_K => Some(&self.q6_k_qkv),
+                _ => None,
+            }
+        }
+
         fn for_dtype_swiglu_b1(&self, dtype: GgmlType) -> Option<&MetalPipeline> {
             match dtype {
                 GgmlType::Q4_0 => Some(&self.q4_0_swiglu_b1),
                 GgmlType::Q8_0 => Some(&self.q8_0_swiglu_b1),
                 GgmlType::Q4_K => Some(&self.q4_k_swiglu_b1),
                 GgmlType::Q6_K => Some(&self.q6_k_swiglu_b1),
+                _ => None,
+            }
+        }
+
+        fn for_dtype_swiglu(&self, dtype: GgmlType) -> Option<&MetalPipeline> {
+            match dtype {
+                GgmlType::Q4_0 => Some(&self.q4_0_swiglu),
+                GgmlType::Q8_0 => Some(&self.q8_0_swiglu),
+                GgmlType::Q4_K => Some(&self.q4_k_swiglu),
+                GgmlType::Q6_K => Some(&self.q6_k_swiglu),
+                _ => None,
+            }
+        }
+
+        fn for_dtype_geglu_b1(&self, dtype: GgmlType) -> Option<&MetalPipeline> {
+            match dtype {
+                GgmlType::Q4_0 => Some(&self.q4_0_geglu_b1),
+                GgmlType::Q8_0 => Some(&self.q8_0_geglu_b1),
+                GgmlType::Q4_K => Some(&self.q4_k_geglu_b1),
+                GgmlType::Q6_K => Some(&self.q6_k_geglu_b1),
+                _ => None,
+            }
+        }
+
+        fn for_dtype_geglu(&self, dtype: GgmlType) -> Option<&MetalPipeline> {
+            match dtype {
+                GgmlType::Q4_0 => Some(&self.q4_0_geglu),
+                GgmlType::Q8_0 => Some(&self.q8_0_geglu),
+                GgmlType::Q4_K => Some(&self.q4_k_geglu),
+                GgmlType::Q6_K => Some(&self.q6_k_geglu),
                 _ => None,
             }
         }
@@ -701,7 +862,6 @@ mod imp {
         p_embed: MetalPipeline,
         p_rms_norm: MetalPipeline,
         p_rms_norm_f16: MetalPipeline,
-        p_rms_norm_inplace: MetalPipeline,
         p_rope_q: MetalPipeline,
         p_rope_k_kv: MetalPipeline,
         p_attn: MetalPipeline,
@@ -717,10 +877,12 @@ mod imp {
         p_cast_f16_v4: MetalPipeline,
         p_add_rms_norm: MetalPipeline,
         p_add_rms_norm_f16: MetalPipeline,
+        p_post_norm_add_rms_norm: MetalPipeline,
+        p_post_norm_add_rms_norm_f16: MetalPipeline,
         p_argmax: MetalPipeline,
         p_matmul: MatmulPipelines,
         p_matmul_m4: Option<TensorMatmulPipelines>,
-        ctx: MetalContext,
+        ctx: Arc<MetalContext>,
 
         // Metadata & model structure (dropped after Metal resources).
         pub config: ModelConfig,
@@ -748,12 +910,11 @@ mod imp {
                 return Err("max_seq_len must be > 0".to_string());
             }
 
-            let ctx = MetalContext::new()?;
+            let ctx = Arc::new(MetalContext::new()?);
 
             let p_embed = ctx.pipeline("embed_lookup")?;
             let p_rms_norm = ctx.pipeline("rms_norm")?;
             let p_rms_norm_f16 = ctx.pipeline("rms_norm_f16")?;
-            let p_rms_norm_inplace = ctx.pipeline("rms_norm_inplace")?;
             let p_rope_q = ctx.pipeline("rope_q")?;
             let p_rope_k_kv = ctx.pipeline("rope_k_and_kv_write")?;
             let p_attn = ctx.pipeline("gqa_causal_attention")?;
@@ -769,6 +930,8 @@ mod imp {
             let p_cast_f16_v4 = ctx.pipeline("cast_f32_to_f16_v4")?;
             let p_add_rms_norm = ctx.pipeline("add_residual_rms_norm")?;
             let p_add_rms_norm_f16 = ctx.pipeline("add_residual_rms_norm_f16")?;
+            let p_post_norm_add_rms_norm = ctx.pipeline("post_norm_add_rms_norm")?;
+            let p_post_norm_add_rms_norm_f16 = ctx.pipeline("post_norm_add_rms_norm_f16")?;
             let p_argmax = ctx.pipeline("argmax_rows")?;
             let p_matmul = MatmulPipelines::load(&ctx)?;
             let p_matmul_m4 = if ctx.has_tensor {
@@ -1012,7 +1175,6 @@ mod imp {
                 p_embed,
                 p_rms_norm,
                 p_rms_norm_f16,
-                p_rms_norm_inplace,
                 p_rope_q,
                 p_rope_k_kv,
                 p_attn,
@@ -1028,6 +1190,8 @@ mod imp {
                 p_cast_f16_v4,
                 p_add_rms_norm,
                 p_add_rms_norm_f16,
+                p_post_norm_add_rms_norm,
+                p_post_norm_add_rms_norm_f16,
                 p_argmax,
                 p_matmul,
                 p_matmul_m4,
@@ -1121,14 +1285,13 @@ mod imp {
                 out_buf.raw(),
             ];
             let offsets = [w.offset, 0, bias_off.unwrap_or(0), 0];
-            if batch >= 96 && w.rows >= 2048 {
+            let gx = w.rows.div_ceil(64) as u32;
+            let gy128 = batch.div_ceil(128) as u32;
+            if batch >= 96 && gx * gy128 >= 32 {
                 let pso_t128 = m4.for_dtype_t128(w.dtype);
-                let gx = w.rows.div_ceil(64) as u32;
-                let gy = batch.div_ceil(128) as u32;
-                cmd.dispatch(pso_t128, &bufs, &offsets, &params, (gx, gy, 1), (32, 4, 1));
+                cmd.dispatch(pso_t128, &bufs, &offsets, &params, (gx, gy128, 1), (32, 4, 1));
             } else {
                 let pso_t64 = m4.for_dtype_t64(w.dtype);
-                let gx = w.rows.div_ceil(64) as u32;
                 let gy = batch.div_ceil(64) as u32;
                 cmd.dispatch(pso_t64, &bufs, &offsets, &params, (gx, gy, 1), (32, 4, 1));
             }
@@ -1173,16 +1336,93 @@ mod imp {
                 return;
             }
             let pso = self.p_matmul.for_dtype(w.dtype);
-            let (gx, gy, tg) = match w.dtype {
-                GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q6_K => {
-                    (w.rows.div_ceil(16) as u32, batch.div_ceil(8) as u32, (32, 8, 1))
-                }
-                _ => (w.rows.div_ceil(4) as u32, batch.div_ceil(8) as u32, (32, 4, 1)),
+            let gx = if MatmulPipelines::uses_8row_verify(w.dtype) {
+                w.rows.div_ceil(8) as u32
+            } else {
+                w.rows.div_ceil(4) as u32
             };
-            cmd.dispatch(pso, &bufs, &offsets, &params, (gx, gy, 1), tg);
+            cmd.dispatch(
+                pso,
+                &bufs,
+                &offsets,
+                &params,
+                (gx, batch.div_ceil(8) as u32, 1),
+                (32, 4, 1),
+            );
         }
 
-        fn encode_layers(&self, cmd: &mut MetalCmd, batch: usize, start_pos: usize) {
+        #[allow(clippy::too_many_arguments)]
+        fn encode_residual_rms_norm(
+            &self,
+            cmd: &mut MetalCmd,
+            hidden_off: usize,
+            proj_off: usize,
+            post_norm_off: Option<usize>,
+            next_norm_off: usize,
+            out_f16: bool,
+            batch: usize,
+        ) {
+            let params = RmsNormParams {
+                dim: self.config.hidden_dim as u32,
+                eps: self.config.rms_norm_eps,
+            };
+            let out_buf = if out_f16 {
+                self.x_half_buf.raw()
+            } else {
+                self.norm_buf.raw()
+            };
+            if let Some(post_off) = post_norm_off {
+                let pso = if out_f16 {
+                    &self.p_post_norm_add_rms_norm_f16
+                } else {
+                    &self.p_post_norm_add_rms_norm
+                };
+                cmd.dispatch(
+                    pso,
+                    &[
+                        self.hidden_buf.raw(),
+                        self.proj_out_buf.raw(),
+                        self.norms_buf.raw(),
+                        self.norms_buf.raw(),
+                        out_buf,
+                    ],
+                    &[hidden_off, proj_off, post_off, next_norm_off, 0],
+                    &params,
+                    (batch as u32, 1, 1),
+                    (256, 1, 1),
+                );
+            } else {
+                let pso = if out_f16 {
+                    &self.p_add_rms_norm_f16
+                } else {
+                    &self.p_add_rms_norm
+                };
+                cmd.dispatch(
+                    pso,
+                    &[
+                        self.hidden_buf.raw(),
+                        self.proj_out_buf.raw(),
+                        self.norms_buf.raw(),
+                        out_buf,
+                    ],
+                    &[hidden_off, proj_off, next_norm_off, 0],
+                    &params,
+                    (batch as u32, 1, 1),
+                    (256, 1, 1),
+                );
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn encode_layers(
+            &self,
+            cmd: &mut MetalCmd,
+            batch: usize,
+            start_pos: usize,
+            bidir_end: usize,
+            is_last_chunk: bool,
+            return_all: bool,
+        ) {
             let hidden_dim = self.config.hidden_dim;
             let n_heads = self.config.n_heads;
             let n_kv_heads = self.config.n_kv_heads;
@@ -1195,8 +1435,6 @@ mod imp {
             let attn_softcap = self.config.attn_logit_softcap;
             let use_geglu = self.config.use_geglu;
             let neox = u32::from(self.rope_neox);
-            let ffn_count = batch * ffn_dim;
-            let ffn_gx = ffn_count.div_ceil(256) as u32;
 
             let use_m4 = batch >= 18 && self.p_matmul_m4.is_some();
 
@@ -1238,21 +1476,25 @@ mod imp {
                 cmd.barrier();
             }
 
+            let n_layers = self.layers.len();
+            let last_tok_hidden_off = (batch - 1) * hidden_dim * 4;
             for (l, layer) in self.layers.iter().enumerate() {
                 let layer_off = (l * self.max_seq_len * kv_dim) as u32;
+                let is_last_layer = l + 1 == n_layers;
+                let kv_only_tail = !is_last_chunk && is_last_layer;
+                let last_tok_only = is_last_chunk && !return_all && batch > 1 && is_last_layer;
+
+                // Active batch/offset/pos for the Q + Attention + O + FFN portion of this layer.
+                let (eff_batch, eff_start_pos, eff_use_m4, eff_hidden_off) = if last_tok_only {
+                    (1usize, start_pos + batch - 1, false, last_tok_hidden_off)
+                } else {
+                    (batch, start_pos, use_m4, 0usize)
+                };
 
                 // Q/K/V projections (zero-cast direct read of x_half_buf on Metal 4 prefill).
-                if use_m4 {
-                    self.encode_matmul_m4(cmd, layer.wq, layer.bq_off, &self.q_buf, batch);
-                    self.encode_matmul_m4(cmd, layer.wk, layer.bk_off, &self.k_buf, batch);
-                    self.encode_matmul_m4(cmd, layer.wv, layer.bv_off, &self.v_buf, batch);
-                } else {
-                    self.encode_matmul(cmd, layer.wq, &self.norm_buf, 0, layer.bq_off, &self.q_buf, batch);
-                    self.encode_matmul(cmd, layer.wk, &self.norm_buf, 0, layer.bk_off, &self.k_buf, batch);
-                    self.encode_matmul(cmd, layer.wv, &self.norm_buf, 0, layer.bv_off, &self.v_buf, batch);
-                }
-                cmd.barrier();
-
+                // On non-last prefill chunks, the final layer only needs K/V written to KV cache.
+                // On the last chunk when only final-token logits are requested, K/V run for all
+                // tokens while Q/Attn/O/FFN run for only the final token (B=1).
                 let layer_swa = self.config.layer_sliding_window(l);
                 let (rc_raw, rs_raw) = if layer_swa > 0 {
                     (
@@ -1269,57 +1511,212 @@ mod imp {
                     (self.rope_cos_buf.raw(), self.rope_sin_buf.raw())
                 };
 
-                // Fused optional per-head QK-Norm + RoPE + KV cache write (concurrent q vs k/v).
-                cmd.dispatch(
-                    &self.p_rope_q,
-                    &[
-                        self.q_buf.raw(),
-                        rc_raw,
-                        rs_raw,
-                        self.norms_buf.raw(),
-                    ],
-                    &[0, 0, 0, layer.q_norm_off.unwrap_or(0)],
-                    &RopeParams {
-                        n_heads: n_heads as u32,
-                        head_dim: head_dim as u32,
-                        rope_half: rope_half as u32,
-                        start_pos: start_pos as u32,
-                        neox,
-                        kv_dim: kv_dim as u32,
-                        layer_off,
-                        has_norm: u32::from(layer.q_norm_off.is_some()),
-                        eps,
-                    },
-                    (n_heads as u32, batch as u32, 1),
-                    (32, 1, 1),
-                );
-                cmd.dispatch(
-                    &self.p_rope_k_kv,
-                    &[
-                        self.k_buf.raw(),
-                        self.v_buf.raw(),
-                        rc_raw,
-                        rs_raw,
-                        self.k_cache_buf.raw(),
-                        self.v_cache_buf.raw(),
-                        self.norms_buf.raw(),
-                    ],
-                    &[0, 0, 0, 0, 0, 0, layer.k_norm_off.unwrap_or(0)],
-                    &RopeParams {
-                        n_heads: n_kv_heads as u32,
-                        head_dim: head_dim as u32,
-                        rope_half: rope_half as u32,
-                        start_pos: start_pos as u32,
-                        neox,
-                        kv_dim: kv_dim as u32,
-                        layer_off,
-                        has_norm: u32::from(layer.k_norm_off.is_some()),
-                        eps,
-                    },
-                    (n_kv_heads as u32, batch as u32, 1),
-                    (32, 1, 1),
-                );
-                cmd.barrier();
+                if last_tok_only && use_m4 {
+                    self.encode_matmul_m4(cmd, layer.wk, layer.bk_off, &self.k_buf, batch);
+                    self.encode_matmul_m4(cmd, layer.wv, layer.bv_off, &self.v_buf, batch);
+                    // Compute FP32 pre-attn norm for the final token concurrently with K/V.
+                    cmd.dispatch(
+                        &self.p_rms_norm,
+                        &[
+                            self.hidden_buf.raw(),
+                            self.norms_buf.raw(),
+                            self.norm_buf.raw(),
+                        ],
+                        &[last_tok_hidden_off, layer.attn_norm_off, 0],
+                        &RmsNormParams {
+                            dim: hidden_dim as u32,
+                            eps,
+                        },
+                        (1, 1, 1),
+                        (256, 1, 1),
+                    );
+                    cmd.barrier();
+
+                    // Run B=1 Q projection concurrently with full-batch K/V RoPE + KV cache write.
+                    self.encode_matmul(cmd, layer.wq, &self.norm_buf, 0, layer.bq_off, &self.q_buf, 1);
+                    cmd.dispatch(
+                        &self.p_rope_k_kv,
+                        &[
+                            self.k_buf.raw(),
+                            self.v_buf.raw(),
+                            rc_raw,
+                            rs_raw,
+                            self.k_cache_buf.raw(),
+                            self.v_cache_buf.raw(),
+                            self.norms_buf.raw(),
+                        ],
+                        &[0, 0, 0, 0, 0, 0, layer.k_norm_off.unwrap_or(0)],
+                        &RopeParams {
+                            n_heads: n_kv_heads as u32,
+                            head_dim: head_dim as u32,
+                            rope_half: rope_half as u32,
+                            start_pos: start_pos as u32,
+                            neox,
+                            kv_dim: kv_dim as u32,
+                            layer_off,
+                            has_norm: u32::from(layer.k_norm_off.is_some()),
+                            eps,
+                        },
+                        (n_kv_heads as u32, batch as u32, 1),
+                        (32, 1, 1),
+                    );
+                    cmd.barrier();
+
+                    cmd.dispatch(
+                        &self.p_rope_q,
+                        &[self.q_buf.raw(), rc_raw, rs_raw, self.norms_buf.raw()],
+                        &[0, 0, 0, layer.q_norm_off.unwrap_or(0)],
+                        &RopeParams {
+                            n_heads: n_heads as u32,
+                            head_dim: head_dim as u32,
+                            rope_half: rope_half as u32,
+                            start_pos: eff_start_pos as u32,
+                            neox,
+                            kv_dim: kv_dim as u32,
+                            layer_off,
+                            has_norm: u32::from(layer.q_norm_off.is_some()),
+                            eps,
+                        },
+                        (n_heads as u32, 1, 1),
+                        (32, 1, 1),
+                    );
+                    cmd.barrier();
+                } else {
+                    if use_m4 {
+                        if !kv_only_tail {
+                            self.encode_matmul_m4(cmd, layer.wq, layer.bq_off, &self.q_buf, batch);
+                        }
+                        self.encode_matmul_m4(cmd, layer.wk, layer.bk_off, &self.k_buf, batch);
+                        self.encode_matmul_m4(cmd, layer.wv, layer.bv_off, &self.v_buf, batch);
+                    } else if !kv_only_tail
+                        && !last_tok_only
+                        && batch <= 17
+                        && layer.wq.dtype == layer.wk.dtype
+                        && layer.wk.dtype == layer.wv.dtype
+                    {
+                        let fused_qkv = if batch == 1 {
+                            self.p_matmul
+                                .for_dtype_qkv_b1(layer.wq.dtype)
+                                .map(|pso| (pso, 1u32))
+                        } else {
+                            self.p_matmul
+                                .for_dtype_qkv(layer.wq.dtype)
+                                .map(|pso| (pso, batch.div_ceil(8) as u32))
+                        };
+                        if let Some((pso_qkv, gy)) = fused_qkv {
+                            let q_tgs = layer.wq.rows.div_ceil(8) as u32;
+                            let k_tgs = layer.wk.rows.div_ceil(8) as u32;
+                            let v_tgs = layer.wv.rows.div_ceil(8) as u32;
+                            let qkv_params = QkvMatmulParams {
+                                q_rows: layer.wq.rows as u32,
+                                k_rows: layer.wk.rows as u32,
+                                v_rows: layer.wv.rows as u32,
+                                cols: layer.wq.cols as u32,
+                                batch: batch as u32,
+                                has_bq: u32::from(layer.bq_off.is_some()),
+                                has_bk: u32::from(layer.bk_off.is_some()),
+                                has_bv: u32::from(layer.bv_off.is_some()),
+                                bq_f32_off: layer.bq_off.map_or(0, |o| (o / 4) as u32),
+                                bk_f32_off: layer.bk_off.map_or(0, |o| (o / 4) as u32),
+                                bv_f32_off: layer.bv_off.map_or(0, |o| (o / 4) as u32),
+                            };
+                            cmd.dispatch(
+                                pso_qkv,
+                                &[
+                                    self.weights_buf.raw(),
+                                    self.weights_buf.raw(),
+                                    self.weights_buf.raw(),
+                                    self.norm_buf.raw(),
+                                    self.norms_buf.raw(),
+                                    self.q_buf.raw(),
+                                    self.k_buf.raw(),
+                                    self.v_buf.raw(),
+                                ],
+                                &[layer.wq.offset, layer.wk.offset, layer.wv.offset, 0, 0, 0, 0, 0],
+                                &qkv_params,
+                                (q_tgs + k_tgs + v_tgs, gy, 1),
+                                (32, 4, 1),
+                            );
+                        } else {
+                            self.encode_matmul(cmd, layer.wq, &self.norm_buf, 0, layer.bq_off, &self.q_buf, batch);
+                            self.encode_matmul(cmd, layer.wk, &self.norm_buf, 0, layer.bk_off, &self.k_buf, batch);
+                            self.encode_matmul(cmd, layer.wv, &self.norm_buf, 0, layer.bv_off, &self.v_buf, batch);
+                        }
+                    } else {
+                        if !kv_only_tail {
+                            let q_x_off = if last_tok_only { last_tok_hidden_off } else { 0 };
+                            self.encode_matmul(
+                                cmd,
+                                layer.wq,
+                                &self.norm_buf,
+                                q_x_off,
+                                layer.bq_off,
+                                &self.q_buf,
+                                eff_batch,
+                            );
+                        }
+                        self.encode_matmul(cmd, layer.wk, &self.norm_buf, 0, layer.bk_off, &self.k_buf, batch);
+                        self.encode_matmul(cmd, layer.wv, &self.norm_buf, 0, layer.bv_off, &self.v_buf, batch);
+                    }
+                    cmd.barrier();
+
+                    // Fused optional per-head QK-Norm + RoPE + KV cache write (concurrent q vs k/v).
+                    if !kv_only_tail {
+                        cmd.dispatch(
+                            &self.p_rope_q,
+                            &[
+                                self.q_buf.raw(),
+                                rc_raw,
+                                rs_raw,
+                                self.norms_buf.raw(),
+                            ],
+                            &[0, 0, 0, layer.q_norm_off.unwrap_or(0)],
+                            &RopeParams {
+                                n_heads: n_heads as u32,
+                                head_dim: head_dim as u32,
+                                rope_half: rope_half as u32,
+                                start_pos: eff_start_pos as u32,
+                                neox,
+                                kv_dim: kv_dim as u32,
+                                layer_off,
+                                has_norm: u32::from(layer.q_norm_off.is_some()),
+                                eps,
+                            },
+                            (n_heads as u32, eff_batch as u32, 1),
+                            (32, 1, 1),
+                        );
+                    }
+                    cmd.dispatch(
+                        &self.p_rope_k_kv,
+                        &[
+                            self.k_buf.raw(),
+                            self.v_buf.raw(),
+                            rc_raw,
+                            rs_raw,
+                            self.k_cache_buf.raw(),
+                            self.v_cache_buf.raw(),
+                            self.norms_buf.raw(),
+                        ],
+                        &[0, 0, 0, 0, 0, 0, layer.k_norm_off.unwrap_or(0)],
+                        &RopeParams {
+                            n_heads: n_kv_heads as u32,
+                            head_dim: head_dim as u32,
+                            rope_half: rope_half as u32,
+                            start_pos: start_pos as u32,
+                            neox,
+                            kv_dim: kv_dim as u32,
+                            layer_off,
+                            has_norm: u32::from(layer.k_norm_off.is_some()),
+                            eps,
+                        },
+                        (n_kv_heads as u32, batch as u32, 1),
+                        (32, 1, 1),
+                    );
+                    if kv_only_tail {
+                        break;
+                    }
+                    cmd.barrier();
+                }
 
                 // Causal GQA attention: Metal 4 tensor FlashAttention for prefill (head_dim 64/128/256),
                 // tiled Metal 3 FlashAttention fallback, vectorized 8-sg attention for decode/verify.
@@ -1328,14 +1725,15 @@ mod imp {
                     n_kv_heads: n_kv_heads as u32,
                     head_dim: head_dim as u32,
                     kv_dim: kv_dim as u32,
-                    start_pos: start_pos as u32,
+                    start_pos: eff_start_pos as u32,
                     layer_off,
-                    batch: batch as u32,
+                    batch: eff_batch as u32,
                     window_size: layer_swa as u32,
                     scale: attn_scale,
                     softcap: attn_softcap,
+                    bidir_end: bidir_end as u32,
                 };
-                if use_m4 && (head_dim == 64 || head_dim == 128 || head_dim == 256) {
+                if eff_use_m4 && (head_dim == 64 || head_dim == 128 || head_dim == 256) {
                     let m4 = self.p_matmul_m4.as_ref().expect("checked use_m4");
                     let (fa_pso, bq) = match head_dim {
                         64 => (&m4.fa_d64, 32usize),
@@ -1352,13 +1750,13 @@ mod imp {
                         ],
                         &[0, 0, 0, 0],
                         &attn_params,
-                        (n_heads as u32, batch.div_ceil(bq) as u32, 1),
+                        (n_heads as u32, eff_batch.div_ceil(bq) as u32, 1),
                         (32, 4, 1),
                     );
                     cmd.barrier();
-                    self.encode_matmul_m4(cmd, layer.wo, None, &self.proj_out_buf, batch);
+                    self.encode_matmul_m4(cmd, layer.wo, None, &self.proj_out_buf, eff_batch);
                 } else {
-                    if batch >= 18 && head_dim <= 128 {
+                    if eff_batch >= 18 && head_dim <= 128 {
                         cmd.dispatch(
                             &self.p_attn_prefill,
                             &[
@@ -1369,7 +1767,7 @@ mod imp {
                             ],
                             &[0, 0, 0, 0],
                             &attn_params,
-                            (n_heads as u32, batch.div_ceil(8) as u32, 1),
+                            (n_heads as u32, eff_batch.div_ceil(8) as u32, 1),
                             (32, 8, 1),
                         );
                     } else {
@@ -1383,82 +1781,45 @@ mod imp {
                             ],
                             &[0, 0, 0, 0],
                             &attn_params,
-                            (n_heads as u32, batch as u32, 1),
+                            (n_heads as u32, eff_batch as u32, 1),
                             (32, 8, 1),
                         );
                     }
                     cmd.barrier();
-                    if use_m4 {
-                        self.encode_cast_f16(cmd, &self.attn_out_buf, batch * n_heads * head_dim);
+                    if eff_use_m4 {
+                        self.encode_cast_f16(cmd, &self.attn_out_buf, eff_batch * n_heads * head_dim);
                         cmd.barrier();
-                        self.encode_matmul_m4(cmd, layer.wo, None, &self.proj_out_buf, batch);
+                        self.encode_matmul_m4(cmd, layer.wo, None, &self.proj_out_buf, eff_batch);
                     } else {
-                        self.encode_matmul(cmd, layer.wo, &self.attn_out_buf, 0, None, &self.proj_out_buf, batch);
+                        self.encode_matmul(cmd, layer.wo, &self.attn_out_buf, 0, None, &self.proj_out_buf, eff_batch);
                     }
                 }
                 cmd.barrier();
 
-                // Optional Gemma 2/3 post-attention RMSNorm before residual add.
-                if let Some(post_attn_off) = layer.post_attn_norm_off {
-                    cmd.dispatch(
-                        &self.p_rms_norm_inplace,
-                        &[self.proj_out_buf.raw(), self.norms_buf.raw()],
-                        &[0, post_attn_off],
-                        &RmsNormParams {
-                            dim: hidden_dim as u32,
-                            eps,
-                        },
-                        (batch as u32, 1, 1),
-                        (256, 1, 1),
-                    );
-                    cmd.barrier();
-                }
-
-                // Fused residual add & pre-FFN RMSNorm (writes half4 directly into x_half_buf on M4 prefill).
-                if use_m4 {
-                    cmd.dispatch(
-                        &self.p_add_rms_norm_f16,
-                        &[
-                            self.hidden_buf.raw(),
-                            self.proj_out_buf.raw(),
-                            self.norms_buf.raw(),
-                            self.x_half_buf.raw(),
-                        ],
-                        &[0, 0, layer.ffn_norm_off, 0],
-                        &RmsNormParams {
-                            dim: hidden_dim as u32,
-                            eps,
-                        },
-                        (batch as u32, 1, 1),
-                        (256, 1, 1),
-                    );
-                } else {
-                    cmd.dispatch(
-                        &self.p_add_rms_norm,
-                        &[
-                            self.hidden_buf.raw(),
-                            self.proj_out_buf.raw(),
-                            self.norms_buf.raw(),
-                            self.norm_buf.raw(),
-                        ],
-                        &[0, 0, layer.ffn_norm_off, 0],
-                        &RmsNormParams {
-                            dim: hidden_dim as u32,
-                            eps,
-                        },
-                        (batch as u32, 1, 1),
-                        (256, 1, 1),
-                    );
-                }
+                // Fused optional Gemma 2/3 post-attention RMSNorm + residual add + pre-FFN RMSNorm
+                // (writes half4 directly into x_half_buf on Metal 4 prefill).
+                self.encode_residual_rms_norm(
+                    cmd,
+                    eff_hidden_off,
+                    0,
+                    layer.post_attn_norm_off,
+                    layer.ffn_norm_off,
+                    eff_use_m4,
+                    eff_batch,
+                );
                 cmd.barrier();
 
-                // SwiGLU / GeGLU MLP: fused gate+up+silu for B=1 when SwiGLU & dtypes match.
-                if use_m4 {
-                    self.encode_matmul_m4(cmd, layer.w_gate, None, &self.gate_buf, batch);
-                    self.encode_matmul_m4(cmd, layer.w_up, None, &self.up_buf, batch);
+                let eff_ffn_count = eff_batch * ffn_dim;
+                let eff_ffn_gx = eff_ffn_count.div_ceil(256) as u32;
+
+                // SwiGLU / GeGLU MLP: Metal 4 tensor path for prefill, fused gate+up+act for
+                // B=1..17 when dtypes match (eliminates up_buf & act barrier, 0-ULP invariant).
+                if eff_use_m4 {
+                    self.encode_matmul_m4(cmd, layer.w_gate, None, &self.gate_buf, eff_batch);
+                    self.encode_matmul_m4(cmd, layer.w_up, None, &self.up_buf, eff_batch);
                     cmd.barrier();
-                    if ffn_count.is_multiple_of(4) {
-                        let ffn4 = ffn_count / 4;
+                    if eff_ffn_count.is_multiple_of(4) {
+                        let ffn4 = eff_ffn_count / 4;
                         let act_pso = if use_geglu {
                             &self.p_geglu_f16_v4
                         } else {
@@ -1485,21 +1846,56 @@ mod imp {
                             &[self.gate_buf.raw(), self.up_buf.raw()],
                             &[0, 0],
                             &ElemParams {
-                                count: ffn_count as u32,
+                                count: eff_ffn_count as u32,
                             },
-                            (ffn_gx, 1, 1),
+                            (eff_ffn_gx, 1, 1),
                             (256, 1, 1),
                         );
                         cmd.barrier();
-                        self.encode_cast_f16(cmd, &self.gate_buf, ffn_count);
+                        self.encode_cast_f16(cmd, &self.gate_buf, eff_ffn_count);
                     }
                     cmd.barrier();
-                    self.encode_matmul_m4(cmd, layer.w_down, None, &self.proj_out_buf, batch);
-                } else if !use_geglu && batch == 1 && layer.w_gate.dtype == layer.w_up.dtype {
-                    if let Some(pso_swiglu) = self.p_matmul.for_dtype_swiglu_b1(layer.w_gate.dtype) {
-                        let gx = layer.w_gate.rows.div_ceil(8) as u32;
+                    self.encode_matmul_m4(cmd, layer.w_down, None, &self.proj_out_buf, eff_batch);
+                } else {
+                    let fused_ffn = if eff_batch <= 17 && layer.w_gate.dtype == layer.w_up.dtype {
+                        if eff_batch == 1 {
+                            let pso = if use_geglu {
+                                self.p_matmul.for_dtype_geglu_b1(layer.w_gate.dtype)
+                            } else {
+                                self.p_matmul.for_dtype_swiglu_b1(layer.w_gate.dtype)
+                            };
+                            pso.map(|p| {
+                                (
+                                    p,
+                                    (layer.w_gate.rows.div_ceil(8) as u32, 1u32, 1u32),
+                                    (32u32, 4u32, 1u32),
+                                )
+                            })
+                        } else {
+                            let pso = if use_geglu {
+                                self.p_matmul.for_dtype_geglu(layer.w_gate.dtype)
+                            } else {
+                                self.p_matmul.for_dtype_swiglu(layer.w_gate.dtype)
+                            };
+                            pso.map(|p| {
+                                (
+                                    p,
+                                    (
+                                        layer.w_gate.rows.div_ceil(4) as u32,
+                                        eff_batch.div_ceil(8) as u32,
+                                        1u32,
+                                    ),
+                                    (32u32, 4u32, 1u32),
+                                )
+                            })
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some((pso_ffn, grid, tg)) = fused_ffn {
                         cmd.dispatch(
-                            pso_swiglu,
+                            pso_ffn,
                             &[
                                 self.weights_buf.raw(),
                                 self.weights_buf.raw(),
@@ -1510,21 +1906,26 @@ mod imp {
                             &MatmulParams {
                                 rows: layer.w_gate.rows as u32,
                                 cols: layer.w_gate.cols as u32,
-                                batch: 1,
+                                batch: eff_batch as u32,
                                 has_bias: 0,
                             },
-                            (gx, 1, 1),
-                            (32, 4, 1),
+                            grid,
+                            tg,
                         );
                         cmd.barrier();
                     } else {
-                        self.encode_matmul(cmd, layer.w_gate, &self.norm_buf, 0, None, &self.gate_buf, batch);
-                        self.encode_matmul(cmd, layer.w_up, &self.norm_buf, 0, None, &self.up_buf, batch);
+                        self.encode_matmul(cmd, layer.w_gate, &self.norm_buf, 0, None, &self.gate_buf, eff_batch);
+                        self.encode_matmul(cmd, layer.w_up, &self.norm_buf, 0, None, &self.up_buf, eff_batch);
                         cmd.barrier();
-                        if ffn_count.is_multiple_of(4) {
-                            let ffn4 = ffn_count / 4;
+                        if eff_ffn_count.is_multiple_of(4) {
+                            let ffn4 = eff_ffn_count / 4;
+                            let act_pso = if use_geglu {
+                                &self.p_geglu_v4
+                            } else {
+                                &self.p_swiglu_v4
+                            };
                             cmd.dispatch(
-                                &self.p_swiglu_v4,
+                                act_pso,
                                 &[self.gate_buf.raw(), self.up_buf.raw()],
                                 &[0, 0],
                                 &ElemParams {
@@ -1534,114 +1935,38 @@ mod imp {
                                 (256, 1, 1),
                             );
                         } else {
+                            let act_pso = if use_geglu {
+                                &self.p_geglu
+                            } else {
+                                &self.p_swiglu
+                            };
                             cmd.dispatch(
-                                &self.p_swiglu,
+                                act_pso,
                                 &[self.gate_buf.raw(), self.up_buf.raw()],
                                 &[0, 0],
                                 &ElemParams {
-                                    count: ffn_count as u32,
+                                    count: eff_ffn_count as u32,
                                 },
-                                (ffn_gx, 1, 1),
+                                (eff_ffn_gx, 1, 1),
                                 (256, 1, 1),
                             );
                         }
                         cmd.barrier();
                     }
-                    self.encode_matmul(cmd, layer.w_down, &self.gate_buf, 0, None, &self.proj_out_buf, batch);
-                } else {
-                    self.encode_matmul(cmd, layer.w_gate, &self.norm_buf, 0, None, &self.gate_buf, batch);
-                    self.encode_matmul(cmd, layer.w_up, &self.norm_buf, 0, None, &self.up_buf, batch);
-                    cmd.barrier();
-                    if ffn_count.is_multiple_of(4) {
-                        let ffn4 = ffn_count / 4;
-                        let act_pso = if use_geglu {
-                            &self.p_geglu_v4
-                        } else {
-                            &self.p_swiglu_v4
-                        };
-                        cmd.dispatch(
-                            act_pso,
-                            &[self.gate_buf.raw(), self.up_buf.raw()],
-                            &[0, 0],
-                            &ElemParams {
-                                count: ffn4 as u32,
-                            },
-                            (ffn4.div_ceil(256) as u32, 1, 1),
-                            (256, 1, 1),
-                        );
-                    } else {
-                        let act_pso = if use_geglu {
-                            &self.p_geglu
-                        } else {
-                            &self.p_swiglu
-                        };
-                        cmd.dispatch(
-                            act_pso,
-                            &[self.gate_buf.raw(), self.up_buf.raw()],
-                            &[0, 0],
-                            &ElemParams {
-                                count: ffn_count as u32,
-                            },
-                            (ffn_gx, 1, 1),
-                            (256, 1, 1),
-                        );
-                    }
-                    cmd.barrier();
-                    self.encode_matmul(cmd, layer.w_down, &self.gate_buf, 0, None, &self.proj_out_buf, batch);
+                    self.encode_matmul(cmd, layer.w_down, &self.gate_buf, 0, None, &self.proj_out_buf, eff_batch);
                 }
                 cmd.barrier();
                 if let Some(next_layer) = self.layers.get(l + 1) {
-                    // Optional Gemma 2/3 post-FFW RMSNorm before residual add.
-                    if let Some(post_ffw_off) = layer.post_ffw_norm_off {
-                        cmd.dispatch(
-                            &self.p_rms_norm_inplace,
-                            &[self.proj_out_buf.raw(), self.norms_buf.raw()],
-                            &[0, post_ffw_off],
-                            &RmsNormParams {
-                                dim: hidden_dim as u32,
-                                eps,
-                            },
-                            (batch as u32, 1, 1),
-                            (256, 1, 1),
-                        );
-                        cmd.barrier();
-                    }
-                    // Fuse residual add with next layer's pre-attention RMSNorm.
-                    if use_m4 {
-                        cmd.dispatch(
-                            &self.p_add_rms_norm_f16,
-                            &[
-                                self.hidden_buf.raw(),
-                                self.proj_out_buf.raw(),
-                                self.norms_buf.raw(),
-                                self.x_half_buf.raw(),
-                            ],
-                            &[0, 0, next_layer.attn_norm_off, 0],
-                            &RmsNormParams {
-                                dim: hidden_dim as u32,
-                                eps,
-                            },
-                            (batch as u32, 1, 1),
-                            (256, 1, 1),
-                        );
-                    } else {
-                        cmd.dispatch(
-                            &self.p_add_rms_norm,
-                            &[
-                                self.hidden_buf.raw(),
-                                self.proj_out_buf.raw(),
-                                self.norms_buf.raw(),
-                                self.norm_buf.raw(),
-                            ],
-                            &[0, 0, next_layer.attn_norm_off, 0],
-                            &RmsNormParams {
-                                dim: hidden_dim as u32,
-                                eps,
-                            },
-                            (batch as u32, 1, 1),
-                            (256, 1, 1),
-                        );
-                    }
+                    // Fused optional Gemma 2/3 post-FFW RMSNorm + residual add + next layer's pre-attention RMSNorm.
+                    self.encode_residual_rms_norm(
+                        cmd,
+                        0,
+                        0,
+                        layer.post_ffw_norm_off,
+                        next_layer.attn_norm_off,
+                        use_m4,
+                        batch,
+                    );
                     cmd.barrier();
                 }
                 // For the last layer, `run_forward` fuses final residual add + output_norm
@@ -1666,8 +1991,6 @@ mod imp {
             );
 
             let hidden_dim = self.config.hidden_dim;
-            let eps = self.config.rms_norm_eps;
-            let vocab_size = self.output.rows;
             let embd_row_bytes = self.token_embd.row_bytes() as u32;
             let embd_dtype = dtype_id(self.token_embd.dtype);
 
@@ -1711,93 +2034,16 @@ mod imp {
                 );
                 cmd.barrier();
 
-                // All Transformer layers in the same command buffer.
-                self.encode_layers(&mut cmd, chunk_len, chunk_pos);
-
-                // Fused final FFN residual add + RMSNorm + LM head only when needed.
-                if is_last_chunk {
-                    let (lm_hidden_off, lm_batch) = if return_all {
-                        (0usize, chunk_len)
-                    } else {
-                        ((chunk_len - 1) * hidden_dim * 4, 1usize)
-                    };
-                    out_rows = lm_batch;
-
-                    if let Some(post_ffw_off) = self.layers.last().and_then(|l| l.post_ffw_norm_off) {
-                        cmd.dispatch(
-                            &self.p_rms_norm_inplace,
-                            &[self.proj_out_buf.raw(), self.norms_buf.raw()],
-                            &[lm_hidden_off, post_ffw_off],
-                            &RmsNormParams {
-                                dim: hidden_dim as u32,
-                                eps,
-                            },
-                            (lm_batch as u32, 1, 1),
-                            (256, 1, 1),
-                        );
-                        cmd.barrier();
-                    }
-
-                    cmd.dispatch(
-                        &self.p_add_rms_norm,
-                        &[
-                            self.hidden_buf.raw(),
-                            self.proj_out_buf.raw(),
-                            self.norms_buf.raw(),
-                            self.norm_buf.raw(),
-                        ],
-                        &[lm_hidden_off, lm_hidden_off, self.output_norm_off, 0],
-                        &RmsNormParams {
-                            dim: hidden_dim as u32,
-                            eps,
-                        },
-                        (lm_batch as u32, 1, 1),
-                        (256, 1, 1),
-                    );
-                    cmd.barrier();
-                    if lm_batch >= 18 && self.p_matmul_m4.is_some() {
-                        self.encode_cast_f16(&mut cmd, &self.norm_buf, lm_batch * hidden_dim);
-                        cmd.barrier();
-                        self.encode_matmul_m4(&mut cmd, self.output, None, &self.logits_buf, lm_batch);
-                    } else {
-                        self.encode_matmul(
-                            &mut cmd,
-                            self.output,
-                            &self.norm_buf,
-                            0,
-                            None,
-                            &self.logits_buf,
-                            lm_batch,
-                        );
-                    }
-                    if do_argmax {
-                        cmd.barrier();
-                        cmd.dispatch(
-                            &self.p_argmax,
-                            &[self.logits_buf.raw(), self.argmax_out_buf.raw()],
-                            &[0, 0],
-                            &ArgmaxParams {
-                                vocab_size: vocab_size as u32,
-                            },
-                            (lm_batch as u32, 1, 1),
-                            (256, 1, 1),
-                        );
-                    } else if self.config.final_logit_softcap > 0.0 {
-                        let total_logits = lm_batch * vocab_size;
-                        cmd.barrier();
-                        cmd.dispatch(
-                            &self.p_logit_softcap,
-                            &[self.logits_buf.raw()],
-                            &[0],
-                            &SoftcapParams {
-                                count: total_logits as u32,
-                                cap: self.config.final_logit_softcap,
-                            },
-                            (total_logits.div_ceil(256) as u32, 1, 1),
-                            (256, 1, 1),
-                        );
-                    }
-                }
+                // All Transformer layers + final LM head in the same command buffer.
+                out_rows = self.run_forward_tail(
+                    &mut cmd,
+                    chunk_len,
+                    chunk_pos,
+                    0,
+                    is_last_chunk,
+                    return_all,
+                    do_argmax,
+                );
 
                 cmd.commit_and_wait()?;
                 processed = chunk_end;
@@ -1805,6 +2051,174 @@ mod imp {
 
             self.kv_len = start_pos + total;
             Ok(out_rows)
+        }
+
+        pub fn share_ctx(&self) -> Arc<MetalContext> {
+            Arc::clone(&self.ctx)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn run_forward_tail(
+            &self,
+            cmd: &mut MetalCmd,
+            chunk_len: usize,
+            chunk_pos: usize,
+            bidir_end: usize,
+            is_last_chunk: bool,
+            return_all: bool,
+            do_argmax: bool,
+        ) -> usize {
+            let hidden_dim = self.config.hidden_dim;
+            let vocab_size = self.output.rows;
+
+            self.encode_layers(cmd, chunk_len, chunk_pos, bidir_end, is_last_chunk, return_all);
+
+            if !is_last_chunk {
+                return 1;
+            }
+            let (lm_hidden_off, lm_proj_off, lm_batch) = if return_all {
+                (0usize, 0usize, chunk_len)
+            } else {
+                let h_off = (chunk_len - 1) * hidden_dim * 4;
+                let p_off = if chunk_len > 1 && !self.layers.is_empty() {
+                    0usize
+                } else {
+                    h_off
+                };
+                (h_off, p_off, 1usize)
+            };
+
+            let last_post_ffw = self.layers.last().and_then(|l| l.post_ffw_norm_off);
+            let lm_use_m4 = lm_batch >= 18 && self.p_matmul_m4.is_some();
+            self.encode_residual_rms_norm(
+                cmd,
+                lm_hidden_off,
+                lm_proj_off,
+                last_post_ffw,
+                self.output_norm_off,
+                lm_use_m4,
+                lm_batch,
+            );
+            cmd.barrier();
+            if lm_use_m4 {
+                self.encode_matmul_m4(cmd, self.output, None, &self.logits_buf, lm_batch);
+            } else {
+                self.encode_matmul(
+                    cmd,
+                    self.output,
+                    &self.norm_buf,
+                    0,
+                    None,
+                    &self.logits_buf,
+                    lm_batch,
+                );
+            }
+            if do_argmax {
+                cmd.barrier();
+                cmd.dispatch(
+                    &self.p_argmax,
+                    &[self.logits_buf.raw(), self.argmax_out_buf.raw()],
+                    &[0, 0],
+                    &ArgmaxParams {
+                        vocab_size: vocab_size as u32,
+                    },
+                    (lm_batch as u32, 1, 1),
+                    (256, 1, 1),
+                );
+            } else if self.config.final_logit_softcap > 0.0 {
+                let total_logits = lm_batch * vocab_size;
+                cmd.barrier();
+                cmd.dispatch(
+                    &self.p_logit_softcap,
+                    &[self.logits_buf.raw()],
+                    &[0],
+                    &SoftcapParams {
+                        count: total_logits as u32,
+                        cap: self.config.final_logit_softcap,
+                    },
+                    (total_logits.div_ceil(256) as u32, 1, 1),
+                    (256, 1, 1),
+                );
+            }
+            lm_batch
+        }
+
+        fn run_forward_embeddings(
+            &mut self,
+            embs: &[f32],
+            start_pos: usize,
+            bidir_end: usize,
+            return_all: bool,
+            do_argmax: bool,
+        ) -> Result<usize, String> {
+            let hidden_dim = self.config.hidden_dim;
+            assert_eq!(
+                embs.len() % hidden_dim,
+                0,
+                "embeddings length {} must be divisible by hidden_dim {hidden_dim}",
+                embs.len()
+            );
+            let total = embs.len() / hidden_dim;
+            assert!(total > 0, "forward_embeddings requires at least one embedding");
+            assert!(
+                start_pos + total <= self.max_seq_len,
+                "sequence length {} exceeds Metal KV cache capacity {}",
+                start_pos + total,
+                self.max_seq_len
+            );
+            assert!(
+                total <= METAL_MAX_BATCH,
+                "embedding span {total} exceeds METAL_MAX_BATCH {METAL_MAX_BATCH}"
+            );
+            if return_all {
+                assert!(total <= METAL_MAX_LOGIT_BATCH);
+            }
+
+            // Write raw embeddings directly (skipping token lookup AND embd_scale for vision soft tokens).
+            self.hidden_buf.write_slice(embs);
+            let mut cmd = self.ctx.begin_cmd()?;
+            let out_rows = self.run_forward_tail(
+                &mut cmd,
+                total,
+                start_pos,
+                bidir_end,
+                true,
+                return_all,
+                do_argmax,
+            );
+            cmd.commit_and_wait()?;
+            self.kv_len = start_pos + total;
+            Ok(out_rows)
+        }
+
+        pub fn forward_embeddings(
+            &mut self,
+            embs: &[f32],
+            start_pos: usize,
+            bidir_end: usize,
+            return_all_logits: bool,
+        ) -> Vec<Vec<f32>> {
+            let out_rows = self
+                .run_forward_embeddings(embs, start_pos, bidir_end, return_all_logits, false)
+                .expect("Metal forward_embeddings failed");
+            let vocab = self.output.rows;
+            let flat = self.logits_buf.as_slice::<f32>(out_rows * vocab);
+            (0..out_rows)
+                .map(|b| flat[b * vocab..(b + 1) * vocab].to_vec())
+                .collect()
+        }
+
+        pub fn forward_embeddings_argmax(
+            &mut self,
+            embs: &[f32],
+            start_pos: usize,
+            bidir_end: usize,
+            return_all: bool,
+        ) -> Vec<u32> {
+            let out_rows = self
+                .run_forward_embeddings(embs, start_pos, bidir_end, return_all, true)
+                .expect("Metal forward_embeddings_argmax failed");
+            self.argmax_out_buf.as_slice::<u32>(out_rows).to_vec()
         }
 
         pub fn forward_batch(
@@ -2045,11 +2459,10 @@ mod imp {
                             );
                         }
                     } else {
-                        let (gx, gy, tg) = match dtype {
-                            GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q6_K => {
-                                (rows.div_ceil(16) as u32, batch.div_ceil(8) as u32, (32, 8, 1))
-                            }
-                            _ => (rows.div_ceil(4) as u32, batch.div_ceil(8) as u32, (32, 4, 1)),
+                        let gx = if MatmulPipelines::uses_8row_verify(dtype) {
+                            rows.div_ceil(8) as u32
+                        } else {
+                            rows.div_ceil(4) as u32
                         };
                         cmd.dispatch(
                             pso,
@@ -2061,8 +2474,8 @@ mod imp {
                                 batch: batch as u32,
                                 has_bias: 1,
                             },
-                            (gx, gy, 1),
-                            tg,
+                            (gx, batch.div_ceil(8) as u32, 1),
+                            (32, 4, 1),
                         );
                     }
                     cmd.commit_and_wait().unwrap();
@@ -2375,6 +2788,7 @@ mod imp {
                         window_size: 0,
                         scale,
                         softcap: 0.0,
+                        bidir_end: 0,
                     };
 
                     let mut cmd = ctx.begin_cmd().unwrap();
@@ -2468,6 +2882,7 @@ mod imp {
                     window_size,
                     scale,
                     softcap,
+                    bidir_end: 0,
                 };
 
                 let mut cmd = ctx.begin_cmd().unwrap();
@@ -2558,6 +2973,7 @@ mod imp {
                         window_size: 0,
                         scale,
                         softcap: 0.0,
+                        bidir_end: 0,
                     };
 
                     let mut cmd = ctx.begin_cmd().unwrap();
@@ -2700,11 +3116,618 @@ mod imp {
                 .0;
             assert_eq!(cpu_top, gpu_top, "top-1 token mismatch: CPU {cpu_top} vs GPU {gpu_top}");
         }
+
+        #[test]
+        fn metal_v5_fused_qkv_matches_separate_and_zero_ulp() {
+            let ctx = match MetalContext::new() {
+                Ok(c) => c,
+                Err(err) if err.contains("no Metal GPU device") => {
+                    eprintln!("Skipping Metal v5 QKV test: {err}");
+                    return;
+                }
+                Err(err) => panic!("MetalContext::new failed: {err}"),
+            };
+            let matmuls = MatmulPipelines::load(&ctx).expect("load matmul pipelines");
+
+            let dtypes = [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q6_K];
+            let q_rows = 77usize;
+            let k_rows = 29usize;
+            let v_rows = 31usize;
+            let cols = 512usize;
+            let batch = 6usize;
+
+            let x_flat: Vec<f32> = (0..(batch * cols))
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.02)
+                .collect();
+            let mut biases = vec![0.0f32; 4]; // sentinel at 0
+            let bq_f32_off = biases.len();
+            biases.extend((0..q_rows).map(|r| (r as f32 - 30.0) * 0.01));
+            let bk_f32_off = biases.len();
+            biases.extend((0..k_rows).map(|r| (r as f32 - 12.0) * 0.015));
+            let bv_f32_off = biases.len();
+            biases.extend((0..v_rows).map(|r| (r as f32 - 15.0) * 0.012));
+
+            let mut x_buf = ctx.alloc_buffer(x_flat.len() * 4).unwrap();
+            x_buf.write_slice(&x_flat);
+            let mut bias_buf = ctx.alloc_buffer(biases.len() * 4).unwrap();
+            bias_buf.write_slice(&biases);
+            let q_out = ctx.alloc_buffer(batch * q_rows * 4).unwrap();
+            let k_out = ctx.alloc_buffer(batch * k_rows * 4).unwrap();
+            let v_out = ctx.alloc_buffer(batch * v_rows * 4).unwrap();
+            let q_ref = ctx.alloc_buffer(batch * q_rows * 4).unwrap();
+            let k_ref = ctx.alloc_buffer(batch * k_rows * 4).unwrap();
+            let v_ref = ctx.alloc_buffer(batch * v_rows * 4).unwrap();
+
+            for dtype in dtypes {
+                let wq = make_synthetic_weights(dtype, q_rows, cols);
+                let wk = make_synthetic_weights(dtype, k_rows, cols);
+                let wv = make_synthetic_weights(dtype, v_rows, cols);
+                let mut wq_buf = ctx.alloc_buffer(wq.len()).unwrap();
+                wq_buf.write_slice(&wq);
+                let mut wk_buf = ctx.alloc_buffer(wk.len()).unwrap();
+                wk_buf.write_slice(&wk);
+                let mut wv_buf = ctx.alloc_buffer(wv.len()).unwrap();
+                wv_buf.write_slice(&wv);
+
+                let pso_qkv = matmuls.for_dtype_qkv(dtype).unwrap();
+                let pso_qkv_b1 = matmuls.for_dtype_qkv_b1(dtype).unwrap();
+                let pso_sep = matmuls.for_dtype(dtype);
+                let pso_sep_b1 = matmuls.for_dtype_b1(dtype).unwrap();
+                let q_tgs = q_rows.div_ceil(8) as u32;
+                let k_tgs = k_rows.div_ceil(8) as u32;
+                let v_tgs = v_rows.div_ceil(8) as u32;
+
+                for has_bias in [0u32, 1u32] {
+                    let qkv_params = QkvMatmulParams {
+                        q_rows: q_rows as u32,
+                        k_rows: k_rows as u32,
+                        v_rows: v_rows as u32,
+                        cols: cols as u32,
+                        batch: batch as u32,
+                        has_bq: has_bias,
+                        has_bk: has_bias,
+                        has_bv: has_bias,
+                        bq_f32_off: if has_bias != 0 { bq_f32_off as u32 } else { 0 },
+                        bk_f32_off: if has_bias != 0 { bk_f32_off as u32 } else { 0 },
+                        bv_f32_off: if has_bias != 0 { bv_f32_off as u32 } else { 0 },
+                    };
+
+                    // Run fused QKV at B=6 alongside separate matmuls at B=6.
+                    let mut cmd = ctx.begin_cmd().unwrap();
+                    cmd.dispatch(
+                        pso_qkv,
+                        &[
+                            wq_buf.raw(),
+                            wk_buf.raw(),
+                            wv_buf.raw(),
+                            x_buf.raw(),
+                            bias_buf.raw(),
+                            q_out.raw(),
+                            k_out.raw(),
+                            v_out.raw(),
+                        ],
+                        &[0; 8],
+                        &qkv_params,
+                        (q_tgs + k_tgs + v_tgs, batch.div_ceil(8) as u32, 1),
+                        (32, 4, 1),
+                    );
+                    for (w_raw, r, boff, out_raw) in [
+                        (wq_buf.raw(), q_rows, bq_f32_off * 4, q_ref.raw()),
+                        (wk_buf.raw(), k_rows, bk_f32_off * 4, k_ref.raw()),
+                        (wv_buf.raw(), v_rows, bv_f32_off * 4, v_ref.raw()),
+                    ] {
+                        cmd.dispatch(
+                            pso_sep,
+                            &[w_raw, x_buf.raw(), bias_buf.raw(), out_raw],
+                            &[0, 0, if has_bias != 0 { boff } else { 0 }, 0],
+                            &MatmulParams {
+                                rows: r as u32,
+                                cols: cols as u32,
+                                batch: batch as u32,
+                                has_bias,
+                            },
+                            (r.div_ceil(8) as u32, batch.div_ceil(8) as u32, 1),
+                            (32, 4, 1),
+                        );
+                    }
+                    cmd.commit_and_wait().unwrap();
+
+                    let q_b6 = q_out.as_slice::<f32>(batch * q_rows).to_vec();
+                    let k_b6 = k_out.as_slice::<f32>(batch * k_rows).to_vec();
+                    let v_b6 = v_out.as_slice::<f32>(batch * v_rows).to_vec();
+                    for (name, got, want) in [
+                        ("Q", q_b6.as_slice(), q_ref.as_slice::<f32>(batch * q_rows)),
+                        ("K", k_b6.as_slice(), k_ref.as_slice::<f32>(batch * k_rows)),
+                        ("V", v_b6.as_slice(), v_ref.as_slice::<f32>(batch * v_rows)),
+                    ] {
+                        for (idx, (&a, &b)) in got.iter().zip(want.iter()).enumerate() {
+                            assert_eq!(
+                                a.to_bits(),
+                                b.to_bits(),
+                                "fused QKV B={batch} mismatch vs separate for {} {name} has_bias={has_bias} idx={idx}: {a} vs {b}",
+                                dtype.name()
+                            );
+                        }
+                    }
+
+                    // Run fused QKV _b1 on row b=3 and verify exact 0-ULP match with both B=6 and separate _b1.
+                    let qkv_b1_params = QkvMatmulParams {
+                        batch: 1,
+                        ..qkv_params
+                    };
+                    let mut cmd = ctx.begin_cmd().unwrap();
+                    cmd.dispatch(
+                        pso_qkv_b1,
+                        &[
+                            wq_buf.raw(),
+                            wk_buf.raw(),
+                            wv_buf.raw(),
+                            x_buf.raw(),
+                            bias_buf.raw(),
+                            q_out.raw(),
+                            k_out.raw(),
+                            v_out.raw(),
+                        ],
+                        &[0, 0, 0, 3 * cols * 4, 0, 0, 0, 0],
+                        &qkv_b1_params,
+                        (q_tgs + k_tgs + v_tgs, 1, 1),
+                        (32, 4, 1),
+                    );
+                    for (w_raw, r, boff, out_raw) in [
+                        (wq_buf.raw(), q_rows, bq_f32_off * 4, q_ref.raw()),
+                        (wk_buf.raw(), k_rows, bk_f32_off * 4, k_ref.raw()),
+                        (wv_buf.raw(), v_rows, bv_f32_off * 4, v_ref.raw()),
+                    ] {
+                        cmd.dispatch(
+                            pso_sep_b1,
+                            &[w_raw, x_buf.raw(), bias_buf.raw(), out_raw],
+                            &[0, 3 * cols * 4, if has_bias != 0 { boff } else { 0 }, 0],
+                            &MatmulParams {
+                                rows: r as u32,
+                                cols: cols as u32,
+                                batch: 1,
+                                has_bias,
+                            },
+                            (r.div_ceil(8) as u32, 1, 1),
+                            (32, 4, 1),
+                        );
+                    }
+                    cmd.commit_and_wait().unwrap();
+
+                    for (name, b1_got, sep_b1, b6_row) in [
+                        (
+                            "Q",
+                            q_out.as_slice::<f32>(q_rows),
+                            q_ref.as_slice::<f32>(q_rows),
+                            &q_b6[3 * q_rows..4 * q_rows],
+                        ),
+                        (
+                            "K",
+                            k_out.as_slice::<f32>(k_rows),
+                            k_ref.as_slice::<f32>(k_rows),
+                            &k_b6[3 * k_rows..4 * k_rows],
+                        ),
+                        (
+                            "V",
+                            v_out.as_slice::<f32>(v_rows),
+                            v_ref.as_slice::<f32>(v_rows),
+                            &v_b6[3 * v_rows..4 * v_rows],
+                        ),
+                    ] {
+                        for r in 0..b1_got.len() {
+                            assert_eq!(
+                                b1_got[r].to_bits(),
+                                sep_b1[r].to_bits(),
+                                "fused QKV _b1 vs separate _b1 mismatch {} {name} has_bias={has_bias} r={r}",
+                                dtype.name()
+                            );
+                            assert_eq!(
+                                b1_got[r].to_bits(),
+                                b6_row[r].to_bits(),
+                                "0-ULP QKV batch invariance violated {} {name} has_bias={has_bias} r={r}: {} vs {}",
+                                dtype.name(),
+                                b1_got[r],
+                                b6_row[r]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn metal_v5_fused_swiglu_geglu_matches_scalar_and_zero_ulp() {
+            let ctx = match MetalContext::new() {
+                Ok(c) => c,
+                Err(err) if err.contains("no Metal GPU device") => {
+                    eprintln!("Skipping Metal v5 SwiGLU/GeGLU test: {err}");
+                    return;
+                }
+                Err(err) => panic!("MetalContext::new failed: {err}"),
+            };
+            let matmuls = MatmulPipelines::load(&ctx).expect("load matmul pipelines");
+
+            let dtypes = [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q6_K];
+            let rows = 53usize;
+            let cols = 512usize;
+            let batch = 6usize;
+
+            let x_flat: Vec<f32> = (0..(batch * cols))
+                .map(|i| ((i * 29 % 97) as f32 - 48.0) * 0.03)
+                .collect();
+            let mut x_buf = ctx.alloc_buffer(x_flat.len() * 4).unwrap();
+            x_buf.write_slice(&x_flat);
+            let out_b6 = ctx.alloc_buffer(batch * rows * 4).unwrap();
+            let out_b1 = ctx.alloc_buffer(rows * 4).unwrap();
+
+            let in_refs: Vec<&[f32]> = (0..batch)
+                .map(|b| &x_flat[b * cols..(b + 1) * cols])
+                .collect();
+
+            for dtype in dtypes {
+                let wg = make_synthetic_weights(dtype, rows, cols);
+                let mut wu = make_synthetic_weights(dtype, rows, cols);
+                // Perturb w_up slightly so gate != up.
+                for (i, b) in wu.iter_mut().enumerate() {
+                    if i % 7 == 3 {
+                        *b = b.wrapping_add(17);
+                    }
+                }
+                let mut wg_buf = ctx.alloc_buffer(wg.len()).unwrap();
+                wg_buf.write_slice(&wg);
+                let mut wu_buf = ctx.alloc_buffer(wu.len()).unwrap();
+                wu_buf.write_slice(&wu);
+
+                let mat_g = QuantMatrix::new(&wg, rows, cols, dtype);
+                let mat_u = QuantMatrix::new(&wu, rows, cols, dtype);
+                let mut ref_g = vec![vec![0.0f32; rows]; batch];
+                let mut ref_u = vec![vec![0.0f32; rows]; batch];
+                {
+                    let mut rg: Vec<&mut [f32]> = ref_g.iter_mut().map(|v| v.as_mut_slice()).collect();
+                    let mut ru: Vec<&mut [f32]> = ref_u.iter_mut().map(|v| v.as_mut_slice()).collect();
+                    matmul_scalar(&mat_g, &in_refs, &mut rg);
+                    matmul_scalar(&mat_u, &in_refs, &mut ru);
+                }
+
+                for is_geglu in [false, true] {
+                    let pso_b6 = if is_geglu {
+                        matmuls.for_dtype_geglu(dtype).unwrap()
+                    } else {
+                        matmuls.for_dtype_swiglu(dtype).unwrap()
+                    };
+                    let pso_b1 = if is_geglu {
+                        matmuls.for_dtype_geglu_b1(dtype).unwrap()
+                    } else {
+                        matmuls.for_dtype_swiglu_b1(dtype).unwrap()
+                    };
+
+                    let mut cmd = ctx.begin_cmd().unwrap();
+                    cmd.dispatch(
+                        pso_b6,
+                        &[wg_buf.raw(), wu_buf.raw(), x_buf.raw(), out_b6.raw()],
+                        &[0, 0, 0, 0],
+                        &MatmulParams {
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            batch: batch as u32,
+                            has_bias: 0,
+                        },
+                        (rows.div_ceil(4) as u32, batch.div_ceil(8) as u32, 1),
+                        (32, 4, 1),
+                    );
+                    cmd.dispatch(
+                        pso_b1,
+                        &[wg_buf.raw(), wu_buf.raw(), x_buf.raw(), out_b1.raw()],
+                        &[0, 0, 3 * cols * 4, 0],
+                        &MatmulParams {
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            batch: 1,
+                            has_bias: 0,
+                        },
+                        (rows.div_ceil(8) as u32, 1, 1),
+                        (32, 4, 1),
+                    );
+                    cmd.commit_and_wait().unwrap();
+
+                    let gpu_b6 = out_b6.as_slice::<f32>(batch * rows);
+                    let gpu_b1 = out_b1.as_slice::<f32>(rows);
+                    let kind = if is_geglu { "geglu" } else { "swiglu" };
+
+                    for b in 0..batch {
+                        let expected: Vec<f32> = ref_g[b]
+                            .iter()
+                            .zip(ref_u[b].iter())
+                            .map(|(&g, &u)| {
+                                if is_geglu {
+                                    let t = (0.797_884_6 * (0.044_715 * g * g * g + g)).clamp(-10.0, 10.0);
+                                    0.5 * g * (1.0 + t.tanh()) * u
+                                } else {
+                                    (g / (1.0 + (-g).exp())) * u
+                                }
+                            })
+                            .collect();
+                        let got = &gpu_b6[b * rows..(b + 1) * rows];
+                        assert!(got.iter().all(|v| v.is_finite()), "{kind} {} non-finite", dtype.name());
+                        let err = l2_rel_err(got, &expected);
+                        assert!(
+                            err < 2e-3,
+                            "fused {kind} {} b={b} L2 rel err {err}",
+                            dtype.name()
+                        );
+                    }
+
+                    // Exact 0-ULP batch invariance: row b=3 from _b1 == row b=3 from B=6.
+                    let b6_row3 = &gpu_b6[3 * rows..4 * rows];
+                    for (r, (&a, &b)) in gpu_b1.iter().zip(b6_row3.iter()).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "0-ULP {kind} batch invariance violated {} row={r}: {a} vs {b}",
+                            dtype.name()
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn metal_v5_post_norm_add_rms_norm_matches_unfused_and_zero_ulp() {
+            let ctx = match MetalContext::new() {
+                Ok(c) => c,
+                Err(err) if err.contains("no Metal GPU device") => {
+                    eprintln!("Skipping Metal v5 post_norm_add_rms_norm test: {err}");
+                    return;
+                }
+                Err(err) => panic!("MetalContext::new failed: {err}"),
+            };
+            let p_fused = ctx
+                .pipeline("post_norm_add_rms_norm")
+                .expect("load post_norm_add_rms_norm");
+            let p_fused_f16 = ctx
+                .pipeline("post_norm_add_rms_norm_f16")
+                .expect("load post_norm_add_rms_norm_f16");
+            let p_inplace = ctx
+                .pipeline("rms_norm_inplace")
+                .expect("load rms_norm_inplace");
+            let p_add_norm = ctx
+                .pipeline("add_residual_rms_norm")
+                .expect("load add_residual_rms_norm");
+
+            let batch = 5usize;
+            let dim = 1152usize;
+            let eps = 1e-6f32;
+            let hidden: Vec<f32> = (0..(batch * dim))
+                .map(|i| ((i * 23 % 97) as f32 - 48.0) * 0.04)
+                .collect();
+            let proj: Vec<f32> = (0..(batch * dim))
+                .map(|i| ((i * 41 % 89) as f32 - 44.0) * 0.03)
+                .collect();
+            let post_w: Vec<f32> = (0..dim).map(|i| 0.7 + ((i * 11 % 19) as f32) * 0.04).collect();
+            let next_w: Vec<f32> = (0..dim).map(|i| 0.8 + ((i * 17 % 23) as f32) * 0.03).collect();
+
+            let mut h_fused = ctx.alloc_buffer(hidden.len() * 4).unwrap();
+            h_fused.write_slice(&hidden);
+            let mut h_f16 = ctx.alloc_buffer(hidden.len() * 4).unwrap();
+            h_f16.write_slice(&hidden);
+            let mut h_ref = ctx.alloc_buffer(hidden.len() * 4).unwrap();
+            h_ref.write_slice(&hidden);
+            let mut h_b1 = ctx.alloc_buffer(dim * 4).unwrap();
+            h_b1.write_slice(&hidden[2 * dim..3 * dim]);
+
+            let mut proj_ro = ctx.alloc_buffer(proj.len() * 4).unwrap();
+            proj_ro.write_slice(&proj);
+            let mut proj_ref = ctx.alloc_buffer(proj.len() * 4).unwrap();
+            proj_ref.write_slice(&proj);
+            let mut pw_buf = ctx.alloc_buffer(dim * 4).unwrap();
+            pw_buf.write_slice(&post_w);
+            let mut nw_buf = ctx.alloc_buffer(dim * 4).unwrap();
+            nw_buf.write_slice(&next_w);
+
+            let out_fused = ctx.alloc_buffer(hidden.len() * 4).unwrap();
+            let out_f16 = ctx.alloc_buffer(hidden.len() * 2).unwrap();
+            let out_ref = ctx.alloc_buffer(hidden.len() * 4).unwrap();
+            let out_b1 = ctx.alloc_buffer(dim * 4).unwrap();
+
+            let params = RmsNormParams {
+                dim: dim as u32,
+                eps,
+            };
+            let mut cmd = ctx.begin_cmd().unwrap();
+            cmd.dispatch(
+                &p_fused,
+                &[h_fused.raw(), proj_ro.raw(), pw_buf.raw(), nw_buf.raw(), out_fused.raw()],
+                &[0; 5],
+                &params,
+                (batch as u32, 1, 1),
+                (256, 1, 1),
+            );
+            cmd.dispatch(
+                &p_fused_f16,
+                &[h_f16.raw(), proj_ro.raw(), pw_buf.raw(), nw_buf.raw(), out_f16.raw()],
+                &[0; 5],
+                &params,
+                (batch as u32, 1, 1),
+                (256, 1, 1),
+            );
+            cmd.dispatch(
+                &p_fused,
+                &[h_b1.raw(), proj_ro.raw(), pw_buf.raw(), nw_buf.raw(), out_b1.raw()],
+                &[0, 2 * dim * 4, 0, 0, 0],
+                &params,
+                (1, 1, 1),
+                (256, 1, 1),
+            );
+            cmd.dispatch(
+                &p_inplace,
+                &[proj_ref.raw(), pw_buf.raw()],
+                &[0, 0],
+                &params,
+                (batch as u32, 1, 1),
+                (256, 1, 1),
+            );
+            cmd.barrier();
+            cmd.dispatch(
+                &p_add_norm,
+                &[h_ref.raw(), proj_ref.raw(), nw_buf.raw(), out_ref.raw()],
+                &[0; 4],
+                &params,
+                (batch as u32, 1, 1),
+                (256, 1, 1),
+            );
+            cmd.commit_and_wait().unwrap();
+
+            let got_h = h_fused.as_slice::<f32>(batch * dim);
+            let ref_h = h_ref.as_slice::<f32>(batch * dim);
+            let got_o = out_fused.as_slice::<f32>(batch * dim);
+            let ref_o = out_ref.as_slice::<f32>(batch * dim);
+            let got_o16 = out_f16.as_slice::<half::f16>(batch * dim);
+            let got_h_f16 = h_f16.as_slice::<f32>(batch * dim);
+
+            let max_h_err = got_h
+                .iter()
+                .zip(ref_h.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_o_err = got_o
+                .iter()
+                .zip(ref_o.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_o16_err = got_o16
+                .iter()
+                .zip(ref_o.iter())
+                .map(|(&a, &b)| (a.to_f32() - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_h_err < 1e-4, "post_norm_add_rms_norm hidden max_err={max_h_err}");
+            assert!(max_o_err < 1e-4, "post_norm_add_rms_norm out max_err={max_o_err}");
+            assert!(max_o16_err < 5e-3, "post_norm_add_rms_norm_f16 out max_err={max_o16_err}");
+            assert_eq!(got_h, got_h_f16, "F32 vs F16 fused kernel hidden mismatch");
+
+            // Exact 0-ULP batch invariance: B=1 on row b=2 == row b=2 of B=5.
+            let b1_h = h_b1.as_slice::<f32>(dim);
+            let b1_o = out_b1.as_slice::<f32>(dim);
+            for d in 0..dim {
+                assert_eq!(
+                    b1_h[d].to_bits(),
+                    got_h[2 * dim + d].to_bits(),
+                    "0-ULP post_norm_add_rms_norm hidden mismatch at d={d}"
+                );
+                assert_eq!(
+                    b1_o[d].to_bits(),
+                    got_o[2 * dim + d].to_bits(),
+                    "0-ULP post_norm_add_rms_norm out mismatch at d={d}"
+                );
+            }
+        }
+
+        #[test]
+        fn metal_v5_last_layer_tail_matches_return_all_zero_ulp() {
+            let model_path = Path::new("models/gemma-3-1b-it-q4_k_m.gguf");
+            if !model_path.exists() {
+                return;
+            }
+            match MetalContext::new() {
+                Ok(_) => {}
+                Err(err) if err.contains("no Metal GPU device") => {
+                    eprintln!("Skipping Metal v5 last-layer tail test: {err}");
+                    return;
+                }
+                Err(err) => panic!("MetalContext::new failed: {err}"),
+            }
+            let prompt = [2u32, 105, 2364, 107, 9259, 106, 107, 105, 4368, 107];
+            let gguf = GgufFile::open(model_path).unwrap();
+            let mut gpu = MetalTransformer::from_gguf(gguf, 128).unwrap();
+
+            let last_only = gpu.forward_batch(&prompt, 0, false);
+            gpu.kv_clear();
+            let all_rows = gpu.forward_batch(&prompt, 0, true);
+            let last_from_all = &all_rows[prompt.len() - 1];
+
+            for (i, (&a, &b)) in last_only[0].iter().zip(last_from_all.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "last-layer single-token tail diverged from return_all at logit {i}: {a} vs {b}"
+                );
+            }
+        }
+
+        #[test]
+        fn metal_v5_gemma3_b1_vs_b8_zero_ulp() {
+            let model_path = Path::new("models/gemma-3-1b-it-q4_k_m.gguf");
+            if !model_path.exists() {
+                return;
+            }
+            match MetalContext::new() {
+                Ok(_) => {}
+                Err(err) if err.contains("no Metal GPU device") => return,
+                Err(err) => panic!("MetalContext::new failed: {err}"),
+            }
+            let prompt = [2u32, 105, 2364, 107, 9259, 106, 107, 105, 4368, 107];
+            let step_toks = [1000u32, 2000, 3000, 4000, 5000, 6000, 7000, 8000];
+
+            let gguf = GgufFile::open(model_path).unwrap();
+            let mut gpu = MetalTransformer::from_gguf(gguf, 128).unwrap();
+
+            // Run B=1 step-by-step after prefill.
+            let _ = gpu.forward_batch(&prompt, 0, false);
+            let mut seq_logits = Vec::with_capacity(step_toks.len());
+            for (i, &tok) in step_toks.iter().enumerate() {
+                seq_logits.push(gpu.forward_batch(&[tok], prompt.len() + i, false).pop().unwrap());
+            }
+
+            // Run B=8 verify after identical prefill.
+            gpu.kv_clear();
+            let _ = gpu.forward_batch(&prompt, 0, false);
+            let batch_logits = gpu.forward_batch(&step_toks, prompt.len(), true);
+
+            for b in 0..step_toks.len() {
+                let mut max_ulp = 0u32;
+                let mut first_diff = None;
+                for (v, (&a, &c)) in seq_logits[b].iter().zip(batch_logits[b].iter()).enumerate() {
+                    if a.to_bits() != c.to_bits() {
+                        let ulp = a.to_bits().abs_diff(c.to_bits());
+                        if ulp > max_ulp {
+                            max_ulp = ulp;
+                        }
+                        if first_diff.is_none() {
+                            first_diff = Some((v, a, c));
+                        }
+                    }
+                }
+                assert!(
+                    first_diff.is_none(),
+                    "Gemma-3-1B B=1 vs B=8 diverged at b={b}: max_ulp={max_ulp}, first={first_diff:?} (l0 dtypes: q={:?} k={:?} v={:?} o={:?} gate={:?} up={:?} down={:?} out={:?})",
+                    gpu.layers[0].wq.dtype,
+                    gpu.layers[0].wk.dtype,
+                    gpu.layers[0].wv.dtype,
+                    gpu.layers[0].wo.dtype,
+                    gpu.layers[0].w_gate.dtype,
+                    gpu.layers[0].w_up.dtype,
+                    gpu.layers[0].w_down.dtype,
+                    gpu.output.dtype,
+                );
+            }
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{MetalContext, MetalTransformer};
+pub use imp::{
+    decode_image_rgb_f32, MetalBuffer, MetalCmd, MetalContext, MetalPipeline, MetalTransformer,
+};
+
+#[cfg(not(target_os = "macos"))]
+pub fn decode_image_rgb_f32(
+    _bytes: &[u8],
+    _target_w: u32,
+    _target_h: u32,
+    _mean: [f32; 3],
+    _std: [f32; 3],
+) -> Result<Vec<f32>, String> {
+    Err("ImageIO image decoding is only available on macOS".to_string())
+}
 
 #[cfg(not(target_os = "macos"))]
 pub struct MetalContext;

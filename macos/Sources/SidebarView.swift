@@ -25,6 +25,9 @@ struct SidebarView: View {
                     Text("New Chat")
                         .font(.system(size: 12.5, weight: .medium))
                     Spacer()
+                    Text("⇧⌘N")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary.opacity(0.75))
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
@@ -46,9 +49,16 @@ struct SidebarView: View {
                         ForEach(client.models) { model in
                             Button(action: { client.switchModel(to: model) }) {
                                 HStack(spacing: 8) {
-                                    Circle()
-                                        .fill(statusColor(for: model))
-                                        .frame(width: 6, height: 6)
+                                    if model.path == client.selectedModelPath, case .starting = client.status {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .scaleEffect(0.65)
+                                            .frame(width: 8, height: 8)
+                                    } else {
+                                        Circle()
+                                            .fill(statusColor(for: model))
+                                            .frame(width: 6, height: 6)
+                                    }
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(model.shortName)
                                             .font(.system(size: 11.5, weight: model.path == client.selectedModelPath ? .semibold : .regular))
@@ -58,7 +68,8 @@ struct SidebarView: View {
                                             .font(.system(size: 10, design: .monospaced))
                                             .foregroundStyle(.secondary)
                                     }
-                                    Spacer()
+                                    Spacer(minLength: 4)
+                                    capabilityBadges(for: model)
                                 }
                                 .contentShape(Rectangle())
                             }
@@ -147,6 +158,32 @@ struct SidebarView: View {
                     client.renameConversation(conv, title: renameDraft)
                 }
                 renamingConv = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func capabilityBadges(for model: LocalModel) -> some View {
+        let isActiveVision = model.path == client.selectedModelPath && client.health?.visionEnabled == true
+        let showVision = model.hasVision || isActiveVision
+        HStack(spacing: 4) {
+            if showVision {
+                Image(systemName: "eye")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.28, green: 0.85, blue: 0.62))
+                    .help("Supports native images (SigLIP vision)")
+            }
+            if model.supportsThinking {
+                Image(systemName: "brain")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(Color(red: 0.68, green: 0.62, blue: 0.98))
+                    .help("Supports reasoning / thinking mode")
+            }
+            if model.isCodeModel {
+                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.38, green: 0.78, blue: 0.98))
+                    .help("Code-specialized model")
             }
         }
     }

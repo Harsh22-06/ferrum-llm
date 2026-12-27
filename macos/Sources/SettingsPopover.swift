@@ -20,6 +20,11 @@ struct SettingsPopover: View {
             Toggle("Highlight SAM drafts", isOn: $client.settings.highlightDrafts)
                 .font(.system(size: 12))
 
+            if client.health?.arch == "qwen3" {
+                Toggle("Qwen3 thinking mode", isOn: $client.settings.enableThinking)
+                    .font(.system(size: 12))
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 Text("Backend")
                     .font(.system(size: 11, weight: .medium))
@@ -110,6 +115,21 @@ struct SettingsPopover: View {
                     .buttonStyle(.plain)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 5) {
+                    ForEach(SystemPromptPreset.presets) { preset in
+                        Button(preset.label) {
+                            if preset.id == "default" {
+                                client.resetDefaultSystemPrompt()
+                            } else {
+                                client.settings.systemPrompt = preset.prompt
+                                client.settings.systemPromptCustomized = true
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                 }
 
                 TextEditor(text: Binding(

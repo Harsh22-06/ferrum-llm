@@ -5,6 +5,14 @@ struct LocalModel: Identifiable, Hashable {
     let name: String
     let path: String
     let sizeBytes: Int64
+    let hasVision: Bool
+
+    init(name: String, path: String, sizeBytes: Int64, hasVision: Bool = false) {
+        self.name = name
+        self.path = path
+        self.sizeBytes = sizeBytes
+        self.hasVision = hasVision
+    }
 
     var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
@@ -12,6 +20,16 @@ struct LocalModel: Identifiable, Hashable {
 
     var shortName: String {
         name.replacingOccurrences(of: ".gguf", with: "")
+    }
+
+    var supportsThinking: Bool {
+        let lower = name.lowercased()
+        return lower.contains("qwen3") || lower.contains("qwq") || lower.contains("deepseek-r1")
+    }
+
+    var isCodeModel: Bool {
+        let lower = name.lowercased()
+        return lower.contains("coder") || lower.contains("codellama") || lower.contains("starcoder")
     }
 }
 
@@ -110,9 +128,15 @@ struct EngineHealth: Codable, Equatable {
     let samStates: Int
     let defaultMode: String
     let defaultMaxDraft: Int
+    let hasVision: Bool?
+    let mmproj: String?
+
+    var visionEnabled: Bool {
+        hasVision == true
+    }
 
     enum CodingKeys: String, CodingKey {
-        case status, model, arch, device
+        case status, model, arch, device, mmproj
         case isMetal = "is_metal"
         case maxCtx = "max_ctx"
         case kvUsed = "kv_used"
@@ -122,6 +146,7 @@ struct EngineHealth: Codable, Equatable {
         case samStates = "sam_states"
         case defaultMode = "default_mode"
         case defaultMaxDraft = "default_max_draft"
+        case hasVision = "has_vision"
     }
 }
 
@@ -140,6 +165,14 @@ struct RaceResult: Codable, Equatable {
     }
 }
 
+enum GenerationPhase: Equatable {
+    case idle
+    case extractingText
+    case encodingImage
+    case waitingFirstToken
+    case streaming
+}
+
 enum ChatRole: String, Codable {
     case user
     case assistant
@@ -150,14 +183,31 @@ struct ChatMessage: Identifiable, Equatable, Codable {
     let role: ChatRole
     var spans: [TokenSpan] = []
     var rawText: String = ""
+    var userPrompt: String? = nil
+    var displaySummary: String? = nil
+    var imageThumbnails: [Data]? = nil
+    var visionModeBadge: String? = nil
+    var thinkingDurationSec: Double? = nil
     var telemetry: Telemetry?
     var stopped: Bool = false
     var errorText: String?
 
-    init(id: UUID = UUID(), role: ChatRole, text: String = "") {
+    init(
+        id: UUID = UUID(),
+        role: ChatRole,
+        text: String = "",
+        userPrompt: String? = nil,
+        displaySummary: String? = nil,
+        imageThumbnails: [Data]? = nil,
+        visionModeBadge: String? = nil
+    ) {
         self.id = id
         self.role = role
         self.rawText = text
+        self.userPrompt = userPrompt
+        self.displaySummary = displaySummary
+        self.imageThumbnails = imageThumbnails
+        self.visionModeBadge = visionModeBadge
     }
 
     mutating func append(span: TokenSpan) {
@@ -179,6 +229,13 @@ struct ChatMessage: Identifiable, Equatable, Codable {
             spans.append(span)
         }
     }
+
+    mutating func append(spans newSpans: [TokenSpan]) {
+        guard !newSpans.isEmpty else { return }
+        for span in newSpans {
+            append(span: span)
+        }
+    }
 }
 
 struct Conversation: Identifiable, Equatable, Codable {
@@ -193,11 +250,41 @@ struct Conversation: Identifiable, Equatable, Codable {
     }
 }
 
+struct SystemPromptPreset: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let prompt: String
+
+    static let presets: [SystemPromptPreset] = [
+        SystemPromptPreset(
+            id: "default",
+            label: "Default",
+            prompt: ""
+        ),
+        SystemPromptPreset(
+            id: "code",
+            label: "Code",
+            prompt: "You are a sharp software engineer. Give exact, minimal, runnable code with brief explanations. When editing provided files, preserve existing style and interfaces."
+        ),
+        SystemPromptPreset(
+            id: "review",
+            label: "Review",
+            prompt: "You are a senior systems code reviewer. Identify concrete bugs, edge cases, performance issues, and security risks concisely with exact fixes."
+        ),
+        SystemPromptPreset(
+            id: "concise",
+            label: "Concise",
+            prompt: "Be extremely concise and direct. Skip filler words and answer with only what matters."
+        ),
+    ]
+}
+
 struct InferenceSettings: Equatable {
     var mode: String = "spec"
     var device: String = "auto"
     var contextLength: Int = 4096
     var highlightDrafts: Bool = false
+    var enableThinking: Bool = true
     var temperature: Double = 0.0
     var maxTokens: Int = 512
     var maxDraftLen: Int = 7

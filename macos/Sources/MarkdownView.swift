@@ -1,19 +1,23 @@
 import AppKit
 import SwiftUI
 
-struct MarkdownView: View {
+struct MarkdownView: View, Equatable {
     let source: String
+
+    static func == (lhs: MarkdownView, rhs: MarkdownView) -> Bool {
+        lhs.source == rhs.source
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(MarkdownBlock.parse(source)) { block in
                 switch block {
                 case .prose(_, let text):
-                    ProseLinesView(text: text)
+                    ProseLinesView(text: text).equatable()
                 case .code(_, let lang, let code):
-                    RichCodeBlockView(language: lang, code: code)
+                    RichCodeBlockView(language: lang, code: code).equatable()
                 case .table(_, let headers, let alignments, let rows):
-                    MarkdownTableView(headers: headers, alignments: alignments, rows: rows)
+                    MarkdownTableView(headers: headers, alignments: alignments, rows: rows).equatable()
                 case .rule:
                     Rectangle()
                         .fill(Color.white.opacity(0.12))
@@ -57,19 +61,30 @@ private struct InlineMarkdownHelper {
     }
 }
 
-private struct ProseLinesView: View {
+private struct ProseLinesView: View, Equatable {
     let text: String
+
+    static func == (lhs: ProseLinesView, rhs: ProseLinesView) -> Bool {
+        lhs.text == rhs.text
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, rawLine in
-                lineView(rawLine)
+                ProseLineRow(raw: rawLine).equatable()
             }
         }
     }
+}
 
-    @ViewBuilder
-    private func lineView(_ raw: String) -> some View {
+private struct ProseLineRow: View, Equatable {
+    let raw: String
+
+    static func == (lhs: ProseLineRow, rhs: ProseLineRow) -> Bool {
+        lhs.raw == rhs.raw
+    }
+
+    var body: some View {
         let leadingSpaces = raw.prefix(while: { $0 == " " }).count
         let tabSpaces = raw.prefix(while: { $0 == "\t" }).count * 2
         let indentLevel = min(3, (leadingSpaces + tabSpaces) / 2)
@@ -168,10 +183,16 @@ private struct ProseLinesView: View {
     }
 }
 
-private struct MarkdownTableView: View {
+private struct MarkdownTableView: View, Equatable {
     let headers: [String]
     let alignments: [TableAlignment]
     let rows: [[String]]
+
+    static func == (lhs: MarkdownTableView, rhs: MarkdownTableView) -> Bool {
+        lhs.headers == rhs.headers &&
+            lhs.alignments == rhs.alignments &&
+            lhs.rows == rhs.rows
+    }
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -266,24 +287,37 @@ private struct ThinkingBlockView: View {
     }
 }
 
-struct RichCodeBlockView: View {
+struct RichCodeBlockView: View, Equatable {
     let language: String
     let code: String
     @State private var copied = false
 
+    static func == (lhs: RichCodeBlockView, rhs: RichCodeBlockView) -> Bool {
+        lhs.language == rhs.language && lhs.code == rhs.code
+    }
+
     private var lineCount: Int {
-        code.components(separatedBy: "\n").count
+        code.isEmpty ? 0 : code.components(separatedBy: "\n").count
+    }
+
+    private var displayLang: String {
+        SyntaxHighlighter.displayLanguage(language)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text(language)
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.75))
-                Text("\(lineCount) \(lineCount == 1 ? "line" : "lines")")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary.opacity(0.7))
+                Text(displayLang)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.84))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                if lineCount > 0 {
+                    Text("\(lineCount) \(lineCount == 1 ? "line" : "lines")")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary.opacity(0.7))
+                }
                 Spacer()
                 Button(action: copy) {
                     HStack(spacing: 4) {
@@ -301,9 +335,9 @@ struct RichCodeBlockView: View {
             .background(Color.white.opacity(0.05))
 
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(code)
+                Text(SyntaxHighlighter.highlight(code: code, language: language))
                     .font(.system(size: 12.5, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .lineSpacing(3)
                     .textSelection(.enabled)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)

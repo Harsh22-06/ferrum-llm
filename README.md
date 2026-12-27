@@ -4,14 +4,14 @@
 [![Release](https://img.shields.io/github/v/release/Harsh22-06/ferrum-llm?label=Apple%20Silicon)](https://github.com/Harsh22-06/ferrum-llm/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A scratch quantized Transformer inference engine in **Rust** for **Apple Silicon**, built with **zero ML frameworks** and only 5 runtime crates (`memmap2`, `rayon`, `half`, `rustc-hash`, `clap`).  
-Runs Qwen2/2.5/3 and Llama-3 GGUF models on **Apple Metal GPU** and **ARMv8.2 `SDOT` CPU**, paired with a **Suffix Automaton speculative decoder** and a native **SwiftUI macOS app**.
+A scratch quantized Transformer & multimodal vision inference engine in **Rust** for **Apple Silicon**, built with **zero ML frameworks** and only 5 runtime crates (`memmap2`, `rayon`, `half`, `rustc-hash`, `clap`).  
+Runs **Qwen2/2.5/3**, **Llama-3**, and **Gemma 1/2/3** (including **native Gemma-3 SigLIP vision**) on **Apple Metal GPU (v5)** and **ARMv8.2 `SDOT` CPU**, paired with a **Suffix Automaton speculative decoder** and a native **SwiftUI macOS app**.
 
 ### At a Glance
-- **Metal GPU v4 (`90–97%` decode, `94–111%` prefill of `llama.cpp`):** Custom MSL decode kernels hit **110.0 GB/s** effective bandwidth on `Qwen2.5-Coder-3B Q4_K_M` (`52.25` vs `55.82 tok/s`). Metal 4 `mpp::tensor_ops::matmul2d` GEMMs + `fa_tensor` FlashAttention (with automatic Metal 3 `simdgroup_matrix` fallback on M1–M4) **beat `llama.cpp` prefill on 3 of 4 models** (`1,401` vs `1,279 tok/s` on 3B `pp512`, `6,852` vs `6,571` on 0.6B `pp256`, `3,821` vs `3,448` on 1B `pp512`).
-- **Model-free speculative decoding:** Blumer's online Suffix Automaton (`O(1)` amortized) + `O(1)` KV rollback + **0-ULP batch invariance** across all 9 GGML dtypes — peaking at **1.27–1.42×** vanilla `llama.cpp` on structured tasks.
-- **Native macOS app (`Ferrum.app`):** Zero-package SwiftUI client with a Hugging Face GGUF Model Hub (`⌘D`), live Markdown + Qwen3 `<think>` blocks, optional SAM draft highlighting, and a collapsible Analytics sidebar (`⌘⌥I`).
-- **CLI + OpenAI API:** Pipe files/stdin, run `--verify`/`--benchmark`, or launch an OpenAI-compatible HTTP/SSE server with an embedded Web Studio UI.
+- **Metal GPU v5 (`90–94%` vanilla decode, `95–103%` prefill, up to `2.05×` `llama.cpp` with SAM):** Zero-SMEM `NR=2` batched verify kernels, fused `B=1`/`B=2..17` QKV + SwiGLU/GeGLU + Gemma-3 post-norm, Metal 4 `mpp::tensor_ops::matmul2d` GEMMs + `fa_tensor` FlashAttention (with automatic Metal 3 fallback on M1–M4), and `MTLResidencySet` pinning. Beats `llama.cpp` prefill on **Llama-3.2-1B**, **Gemma-3-1B**, and **Gemma-3-4B**, and reaches **`1.48–1.66×` average / `1.94–2.05×` peak** vs `llama.cpp` vanilla with lossless SAM decoding.
+- **Native Multimodal Vision + Apple Vision OCR:** From-scratch 27-layer **Gemma-3 SigLIP (`mmproj`)** encoder on Metal 4 tensor cores (`fa_vit_tensor_d72_h` + direct-tensor FP16 GEMMs) encodes `896×896` images into 256 bidirectional soft tokens in **~0.92s** on Apple M5. Text-only models automatically fall back to on-device Apple Vision OCR (`VNRecognizeTextRequest`) in `Ferrum.app`.
+- **Model-free speculative decoding:** Blumer's online Suffix Automaton (`O(1)` amortized) + `O(1)` KV rollback + **0-ULP batch invariance** across all 9 GGML dtypes — 100% bit-for-bit identical to vanilla greedy decoding.
+- **Native macOS app (`Ferrum.app`):** Zero-package SwiftUI client with 40 Hz coalesced streaming, pure-Swift syntax-highlighted code blocks, clickable image lightbox, codebase folder picker, Qwen3 `<think>` disclosure cards + Fast/Think toggle, parallel HTTP Range Hugging Face downloader (`⌘D`), model capability icons (`eye`/`brain`/`</>`), and collapsible Analytics sidebar (`⌘⌥I`).
 
 ---
 
@@ -19,12 +19,12 @@ Runs Qwen2/2.5/3 and Llama-3 GGUF models on **Apple Metal GPU** and **ARMv8.2 `S
 
 ### Prebuilt Release (`macOS 14+`, `arm64`)
 Download from [**Releases**](https://github.com/Harsh22-06/ferrum-llm/releases/latest):
-- **`Ferrum-v0.2.0-arm64.zip`** — native macOS app (`Ferrum.app`) with bundled engine.
-- **`ferrum-llm-v0.2.0-aarch64-apple-darwin.tar.gz`** — standalone CLI + server binary.
+- **`Ferrum-v0.3.0-arm64.zip`** — native macOS app (`Ferrum.app`) with bundled engine.
+- **`ferrum-llm-v0.3.0-aarch64-apple-darwin.tar.gz`** — standalone CLI + OpenAI Vision HTTP/SSE server binary.
 
 ```bash
 # First launch for ad-hoc signed Ferrum.app (clears quarantine flag)
-unzip Ferrum-v0.2.0-arm64.zip && xattr -cr Ferrum.app && open Ferrum.app
+unzip Ferrum-v0.3.0-arm64.zip && xattr -cr Ferrum.app && open Ferrum.app
 ```
 
 ### Build from Source
@@ -38,29 +38,29 @@ open Ferrum.app
 
 ## Benchmarks (Apple M5, 16 GB Unified Memory)
 
-Measured against **`llama.cpp 1.2.0`** (`ggml 1.3.0`, `-ngl 99 -fa 1 -r 3` on Metal) on the exact same `.gguf` files (Apple M5: 4 P-cores + 6 E-cores, 8 GPU cores, Metal 4).
+Measured head-to-head against **`llama-bench`** (`-ngl 99 -fa 1`, Metal backend) on the exact same `.gguf` files (Apple M5: 4 P-cores + 6 E-cores, 8 GPU cores, Metal 4). All `ferrum-llm` speculative runs verified **100% Lossless `PASS`** (`--benchmark -n 256 --max-draft-len 7`).
 
-### Metal GPU Vanilla Decode (`tg256`) & Prefill (`pp256` / `pp512`)
+### Metal v5 vs. `llama.cpp` — Decode (`tg256`), Speculative SAM, & Prefill (`pp512`)
 
-| Model | `ferrum` Decode | `llama.cpp` Decode | % | Eff. BW | `ferrum` `pp256` | `llama.cpp` `pp256` | % | `ferrum` `pp512` | `llama.cpp` `pp512` | % |
+| Model | `ferrum` Vanilla | `llama.cpp` Vanilla | Vanilla % | `ferrum` **Spec Avg** | `ferrum` **Spec Peak** | **Spec Avg vs `llama`** | **Spec Peak vs `llama`** | `ferrum` `pp512` | `llama.cpp` `pp512` | `pp512` % |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen2.5-0.5B Q4_0` | **228.24 tok/s** | 251.33 tok/s | **90.8%** | 97.9 GB/s | **7,922–8,565** | 8,341 | **95–103%** | **8,407** | 8,923 | **94.2%** |
-| `Qwen3-0.6B Q8_0` | **141.96 tok/s** | 156.97 tok/s | **90.4%** | 90.8 GB/s | **6,852** | 6,571 | **104.3%** | **6,777** | 6,469 | **104.8%** |
-| `Llama-3.2-1B Q4_K_M` | **126.78 tok/s** | 130.72 tok/s | **97.0%** | 102.4 GB/s | **3,802** | 3,831 | **99.2%** | **3,821** | 3,448 | **110.8%** |
-| `Qwen2.5-Coder-3B Q4_K_M` | **52.25 tok/s** | 55.82 tok/s | **93.6%** | **110.0 GB/s** | **1,391** | 1,267 | **109.8%** | **1,401** | 1,279 | **109.5%** |
+| `Qwen2.5-0.5B Q4_0` | 223.28 tok/s | 261.68 tok/s | 85.3% | **435.02 tok/s** | **513.59 tok/s** | **1.66×** | **1.96×** | 6,439 tok/s | 8,724 tok/s | 73.8% |
+| `Qwen3-0.6B Q8_0` | 144.24 tok/s | 166.98 tok/s | 86.4% | **160.19 tok/s** | **167.81 tok/s** | **0.96×** | **1.00×** | 6,039 tok/s | 6,591 tok/s | 91.6% |
+| `Llama-3.2-1B Q4_K_M` | 120.29 tok/s | 127.82 tok/s | **94.1%** | **204.26 tok/s** | **247.59 tok/s** | **1.60×** | **1.94×** | **3,603 tok/s** | 3,515 tok/s | **102.5%** |
+| `Gemma-3-1B Q4_K_M` | 87.04 tok/s | 116.97 tok/s | 74.4% | **188.73 tok/s** | **239.35 tok/s** | **1.61×** | **2.05×** | **4,486 tok/s** | 4,358 tok/s | **102.9%** |
+| `Qwen2.5-Coder-3B Q4_K_M` | 51.67 tok/s | 56.20 tok/s | **91.9%** | **83.17 tok/s** | **111.63 tok/s** | **1.48×** | **1.99×** | 1,190 tok/s | 1,240 tok/s | **96.0%** |
+| `Qwen3-4B Q4_K_M` | 40.20 tok/s | 44.48 tok/s | **90.4%** | **41.02 tok/s** | **42.65 tok/s** | **0.92×** | **0.96×** | 883 tok/s | 931 tok/s | **94.9%** |
+| `Gemma-3-4B Q4_K_M` | 40.93 tok/s | 44.79 tok/s | **91.4%** | **73.66 tok/s** | **89.08 tok/s** | **1.64×** | **1.99×** | **1,100 tok/s** | 1,070 tok/s | **102.8%** |
 
-*Set `FERRUM_METAL_TENSOR_DISABLE=1` to force the Metal 3 `simdgroup_matrix` fallback path used on M1–M4 Macs.*
+*Notes: `Qwen3` models run with `<think>` reasoning enabled by default (lower verbatim repetition, zero slowdown thanks to adaptive SAM cooldown); toggling `/no_think` boosts Qwen3-4B speculative decode to `1.56×+`. Set `FERRUM_METAL_TENSOR_DISABLE=1` to force the Metal 3 `simdgroup_matrix` fallback path used on M1–M4 Macs.*
 
-### SAM Speculative Decode (`--benchmark -n 256 --max-draft-len 7`, All `PASS` Lossless)
+### Native Gemma-3-4B SigLIP Vision (`mmproj-F16.gguf`, `896×896` → 256 soft tokens)
 
-| Model | Vanilla Avg | **Spec Avg** | **Spec Peak** | Peak vs `llama.cpp` Vanilla | Accept Rate | Tok/Step |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen2.5-0.5B Q4_0` | 217.77 tok/s | **285.93 tok/s** | **309.24–320.04 tok/s** | **1.23–1.27×** | 76.66% | 3.98 |
-| `Qwen3-0.6B Q8_0` | 138.34 tok/s | 131.26 tok/s | 136.72 tok/s | 0.87× | 23.37% | 1.26 |
-| `Llama-3.2-1B Q4_K_M` | 120.91 tok/s | **154.62 tok/s** | **178.03 tok/s** | **1.36×** | 71.08% | 3.64 |
-| `Qwen2.5-Coder-3B Q4_K_M` | 49.42 tok/s | **56.59–58.60 tok/s** | **70.64–74.09 tok/s** | **1.27–1.33×** | 61.87% | 3.28 |
-
-*`Qwen3-0.6B` shows lower acceptance on short 256-token benchmarks because it spends initial tokens in free-form `<think>` reasoning with minimal verbatim repetition.*
+| Stage | Metal v4 (Initial) | Metal v5 (Final) | Speedup |
+| :--- | ---: | ---: | ---: |
+| SigLIP 27-layer Vision Encode (`896×896`) | 2,691.2 ms | **921.8 ms** | **2.92× faster** |
+| Multimodal Prefill (~290 tok, bidirectional image span) | 545.8 tok/s | **709.0 tok/s** | **+29.9%** |
+| Multimodal Decode (`gemma-3-4b-it-q4_k_m`) | 35.9 tok/s | **40.8–42.7 tok/s** | **+13.4–25.7%** |
 
 <details>
 <summary><strong>More benchmarks:</strong> CPU vs. <code>llama.cpp</code> & Criterion NEON <code>SDOT</code> microbenchmarks</summary>
@@ -73,8 +73,6 @@ Measured against **`llama.cpp 1.2.0`** (`ggml 1.3.0`, `-ngl 99 -fa 1 -r 3` on Me
 | `Qwen3-0.6B Q8_0` | 77.14 tok/s | 104.08 tok/s | 74.1% | 357.18 tok/s | 558.74 tok/s | 63.9% |
 | `Llama-3.2-1B Q4_K_M` | **72.22 tok/s** | 60.92 tok/s | **118.5%** | **156.46 tok/s** | 143.36 tok/s | **109.1%** |
 | `Qwen2.5-Coder-3B Q4_K_M` | **30.66 tok/s** | 23.78 tok/s | **128.9%** | **58.97 tok/s** | 50.10 tok/s | **117.7%** |
-
-*Note: `llama-bench` defaulted to `-t 4` P-cores on CPU, whereas `ferrum-llm` uses `rayon` across all 10 cores. On `Q4_0`/`Q8_0` prefill, `llama.cpp`'s BLAS/Accelerate path remains ~1.6–2× faster.*
 
 #### Criterion CPU Kernel Microbenchmarks (`benches/inference_bench.rs`)
 
@@ -96,35 +94,36 @@ Measured against **`llama.cpp 1.2.0`** (`ggml 1.3.0`, `-ngl 99 -fa 1 -r 3` on Me
 ```mermaid
 flowchart LR
     GGUF["GGUF v2/v3 (mmap2)"] --> Parser["gguf.rs + tokenizer.rs"]
-    Parser --> GPU["metal.rs + kernels.metal + kernels_m4.metal\n(Metal 4 Tensor GEMM/FA + 0-ULP Decode)"]
+    Img["Image / mmproj"] --> Vision["vision.rs\n(SigLIP Metal 4 Tensor ViT)"]
+    Parser --> GPU["metal.rs + kernels.metal + kernels_m4.metal\n(Metal v5 Tensor GEMM/FA + 0-ULP Verify)"]
     Parser --> CPU["model.rs + quant.rs\n(ARMv8.2 SDOT + f16 KV)"]
+    Vision --> Engine
     SAM["sam.rs\n(O(1) recency draft)"] --> Engine["engine.rs\n(Verify + Bonus + O(1) Rollback)"]
     GPU --> Engine
     CPU --> Engine
-    Engine --> CLI["main.rs\n(CLI / --verify / --benchmark)"]
-    Engine --> Server["server.rs + web_ui.html\n(OpenAI HTTP/SSE + Web Studio)"]
-    Server --> App["Ferrum.app\n(Native SwiftUI Client)"]
+    Engine --> CLI["main.rs\n(CLI / --image / --verify / --benchmark)"]
+    Engine --> Server["server.rs + web_ui.html\n(OpenAI Vision HTTP/SSE + Web Studio)"]
+    Server --> App["Ferrum.app\n(Native SwiftUI + Apple Vision OCR)"]
 ```
 
 - **9 GGML dtypes in MSL & CPU:** `F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`.
-- **Dual-library Metal 3 + runtime Metal 4 compilation:** `MTLMathModeFast` for prefill GEMMs, attention, RoPE, norms, and SwiGLU; `MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise` for exact 0-ULP decode and speculative verification. On Apple M5+ (`MTLGPUFamilyMetal4` / `Apple10`), `kernels_m4.metal` compiles at runtime with `MTLLanguageVersion4_0` to run `mpp::tensor_ops::matmul2d` prefill GEMMs (`half × half → float`), `fa_tensor` FlashAttention (`BQ=32, BC=32`), and zero-cast fused FP16 norms/SwiGLU — automatically falling back to Metal 3 `simdgroup_matrix` + tiled FlashAttention on M1–M4 Macs.
-- **Zero-copy weights & concurrent dispatch:** Page-aligned `newBufferWithBytesNoCopy` over `memmap2`, `MTLDispatchTypeConcurrent` command encoder with explicit buffer memory barriers.
-- **No external runtime stack:** Zero `tokio`, `serde`, `regex`, or Swift packages — the HTTP/1.1 + SSE server, JSON parser, and embedded Web Studio UI are written from scratch.
+- **Dual-library Metal 3 + Metal 4 compilation:** `MTLMathModeFast` for prefill GEMMs, FlashAttention, RoPE, norms, and vision; `MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise` for exact 0-ULP decode and speculative verification. On Apple M5+ (`MTLGPUFamilyMetal4` / `Apple10`), `kernels_m4.metal` compiles at runtime with `MTLLanguageVersion4_0` to run direct-tensor `mpp::tensor_ops::matmul2d` GEMMs, `fa_tensor_d{64,128,256}` LLM FlashAttention, and `fa_vit_tensor_d72_h` SigLIP Vision FlashAttention — automatically falling back to Metal 3 on M1–M4 Macs.
+- **Zero-copy weights & residency pinning:** Page-aligned `newBufferWithBytesNoCopy` over `memmap2`, `MTLResidencySet` (macOS 15+), plain-C command buffer encoding with `commandBufferWithUnretainedReferences`, and `MTLDispatchTypeConcurrent` encoders.
+- **No external runtime stack:** Zero `tokio`, `serde`, `regex`, or Swift packages — the HTTP/1.1 + SSE server, JSON parser, base64 decoder, syntax highlighter, and embedded Web Studio UI are written from scratch.
 
 ---
 
-## Supported Models & Scaling
+## Supported Models
 
 Support is **per architecture, not per parameter count** (hyperparameters come dynamically from `{arch}.*` GGUF metadata):
 
-| Architecture | Tokenizers | Status |
-| :--- | :--- | :--- |
-| **Qwen2 / Qwen2.5** (`qwen2`) | GPT-2 byte-level BPE | **Verified** (`0.5B Q4_0`, `3B Q4_K_M`, CPU + Metal) |
-| **Qwen3 dense** (`qwen3`) | GPT-2 byte-level BPE | **Verified** (`0.6B Q8_0`, CPU + Metal) |
-| **Llama 3 / 3.1 / 3.2** (`llama`) | GPT-2 byte-level BPE | **Verified** (`1B Q4_K_M`, CPU + Metal) |
-| **Llama 2 / Mistral v0.x** (`llama`) | SentencePiece (`▁` + `<0xXX>`) | **Unit-tested** (tokenizer round-trip) |
-
-Dense `7B–70B+` models in these architectures already work with zero code changes within unified memory and Metal's single-buffer `maxBufferLength` (~12.7 GB on a 16 GB M5 — fits **7B–8B `Q4_K_M`** comfortably). Planned scaling upgrades: per-tensor Metal buffer wrapping (>12 GB models), multi-shard GGUF loading, `Q8_0` KV cache, MoE (`qwen3moe`, `mixtral`), and Gemma 2/3.
+| Architecture | Tokenizers | Vision | Status |
+| :--- | :--- | :--- | :--- |
+| **Gemma 1 / 2 / 3** (`gemma`, `gemma2`, `gemma3`) | SentencePiece (`▁`) | **Native SigLIP (`mmproj`)** on Gemma-3 4B+ | **Verified** (`1B`, `4B` + `mmproj-F16`, CPU + Metal) |
+| **Qwen2 / Qwen2.5** (`qwen2`) | GPT-2 byte-level BPE | Apple Vision OCR fallback | **Verified** (`0.5B Q4_0`, `3B Q4_K_M`, `7B Q4_K_M`, CPU + Metal) |
+| **Qwen3 dense** (`qwen3`) | GPT-2 byte-level BPE | Apple Vision OCR fallback | **Verified** (`0.6B Q8_0`, `4B Q4_K_M`, CPU + Metal) |
+| **Llama 3 / 3.1 / 3.2** (`llama`) | GPT-2 byte-level BPE | Apple Vision OCR fallback | **Verified** (`1B Q4_K_M`, CPU + Metal) |
+| **Llama 2 / Mistral v0.x** (`llama`) | SentencePiece (`▁` + `<0xXX>`) | Apple Vision OCR fallback | **Unit-tested** (tokenizer round-trip) |
 
 ---
 
@@ -132,37 +131,33 @@ Dense `7B–70B+` models in these architectures already work with zero code chan
 
 ```bash
 # Inspect any GGUF file
-ferrum-llm --inspect models/qwen3-0.6b-q8_0.gguf
+ferrum-llm --inspect models/gemma-3-4b-it-q4_k_m.gguf
 
 # Generate (--device auto|metal|cpu, --mode spec|vanilla, --max-draft-len 7)
 ferrum-llm -m models/qwen2.5-coder-3b-instruct-q4_k_m.gguf -n 256 \
   -p "Write an iterative Rust binary search function."
 
+# Native Gemma-3 Vision (auto-discovers compatible *mmproj*.gguf in the same folder)
+ferrum-llm -m models/gemma-3-4b-it-q4_k_m.gguf --image photo.png \
+  -p "Describe what is in this image."
+
 # Pipe stdin or attach files (ideal for SAM speculative refactoring)
-git diff | ferrum-llm -m models/qwen2.5-0.5b-instruct-q4_0.gguf -p "Summarize these changes."
+git diff | ferrum-llm -m models/qwen2.5-coder-3b-instruct-q4_k_m.gguf -p "Summarize these changes."
 ferrum-llm -m models/qwen2.5-coder-3b-instruct-q4_k_m.gguf --file src/kv_cache.rs \
   -p "Add a doc comment to every public method."
 
-# OpenAI-compatible HTTP/SSE server + embedded Web Studio UI
-ferrum-llm -m models/qwen2.5-coder-3b-instruct-q4_k_m.gguf --serve --open --port 8080
+# OpenAI-compatible HTTP/SSE + Vision server & embedded Web Studio UI
+ferrum-llm -m models/gemma-3-4b-it-q4_k_m.gguf --serve --open --port 8080
 
 # Bit-for-bit greedy parity check & built-in 3-prompt benchmark
-ferrum-llm -m models/qwen3-0.6b-q8_0.gguf --device metal --verify -n 128 -p "Write is_prime in Rust."
-ferrum-llm -m models/qwen2.5-0.5b-instruct-q4_0.gguf --device metal --benchmark -n 256
+ferrum-llm -m models/gemma-3-1b-it-q4_k_m.gguf --device metal --verify -n 128 -p "Write is_prime in Rust."
+ferrum-llm -m models/qwen2.5-coder-3b-instruct-q4_k_m.gguf --device metal --benchmark -n 256
 ```
 
-Pass `"ferrum_trace": true` in `POST /v1/chat/completions` SSE requests for per-token speculative provenance events (`draft_accepted`, `bonus`, `target_correction`, `standard`, `prefill`).
+Pass `"ferrum_trace": true` in `POST /v1/chat/completions` SSE requests for per-token speculative provenance events (`draft_accepted`, `bonus`, `target_correction`, `standard`, `prefill`), or pass OpenAI `image_url` data URIs (`data:image/...;base64,...`) for multimodal vision requests.
 
 ---
 
-## Engineering Notes & Roadmap
+## License
 
-- **`Q4_0` split-nibble layout:** Elements `0..15` occupy low nibbles and `16..31` occupy high nibbles (not interleaved).
-- **macOS 15+ 0-ULP batch invariance:** `MTLMathModeSafe` alone still leaves `mathFloatingPointFunctions` at `MTLMathFloatingPointFunctionsFast`, causing 1–2 ULP drift between `NR=2` decode and `B=8` verification. Pairing `MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise` with explicit `dot4_exact` + `fma(..., acc)` chains restored **exact 0-ULP equality across all 9 dtypes** while keeping fast math active for prefill GEMMs and attention.
-- **Metal v3 roadmap:** Route `B=2..17` speculative verify through `simdgroup_matrix` / fast tiled dequant (recovering `0.5B` spec from `270.9` past `320.9+ tok/s`) and explore larger tiles + Metal 4 tensor ops for prefill.
-
-## Verification
-- `cargo clippy --all-targets -- -D warnings` — **0 warnings**
-- `swiftc` (`./macos/build_app.sh`) — **0 warnings**
-- `cargo test --release` — **37/37 unit + 4/4 integration tests** passed on Apple M5 Metal GPU
-- `cargo bench --no-run` — compiles cleanly
+MIT — see [LICENSE](LICENSE).

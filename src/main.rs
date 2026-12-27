@@ -1,10 +1,11 @@
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use ferrum_llm::engine::{
-    DeviceChoice, Engine, GenerationConfig, GenerationMode, SamplingParams,
+    ContentPart, DeviceChoice, Engine, GenerationConfig, GenerationMode, PromptSegment,
+    SamplingParams,
 };
 use ferrum_llm::gguf::GgufFile;
 use ferrum_llm::server;
@@ -22,6 +23,14 @@ struct Cli {
     /// Path to a GGUF v2/v3 model file for generation, serving, or benchmarking.
     #[arg(short, long, value_name = "MODEL.gguf")]
     model: Option<PathBuf>,
+
+    /// Optional path to a companion vision projector (`mmproj`) GGUF file (auto-discovered when present).
+    #[arg(long, value_name = "MMPROJ.gguf")]
+    mmproj: Option<PathBuf>,
+
+    /// Image file(s) to include with the prompt (repeatable; requires Gemma-3 mmproj).
+    #[arg(long = "image", value_name = "PATH")]
+    images: Vec<PathBuf>,
 
     /// Prompt text to generate a response for (also reads piped stdin when present).
     #[arg(short, long)]
@@ -297,6 +306,53 @@ fn assemble_user_prompt(
     Ok(parts.join("\n\n"))
 }
 
+/// Auto-discover a compatible Gemma-3 `mmproj` GGUF in the same directory as `model_path`.
+fn auto_discover_mmproj(model_path: &Path) -> Option<PathBuf> {
+    let model_gguf = GgufFile::open(model_path).ok()?;
+    let cfg = model_gguf.model_config().ok()?;
+    if cfg.arch != "gemma3" {
+        return None;
+    }
+    let hidden_dim = cfg.hidden_dim;
+    let dir = model_path.parent()?;
+    let model_stem = model_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let mut best: Option<(usize, PathBuf)> = None;
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == model_path {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        if !lower.ends_with(".gguf") || !lower.contains("mmproj") {
+            continue;
+        }
+        let Ok(gguf) = GgufFile::open(&path) else {
+            continue;
+        };
+        if gguf.get_str("clip.projector_type") != Some("gemma3") {
+            continue;
+        }
+        if gguf.get_usize("clip.vision.projection_dim") != Some(hidden_dim) {
+            continue;
+        }
+        let score = usize::from(!model_stem.is_empty() && lower.contains(&model_stem))
+            + usize::from(model_stem.contains("4b") && lower.contains("4b"));
+        if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+            best = Some((score, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 fn main() -> Result<(), String> {
     let cli = Cli::parse();
 
@@ -323,7 +379,18 @@ fn main() -> Result<(), String> {
         .unwrap_or("ferrum-model")
         .to_string();
 
-    let mut engine = Engine::load_with_device(&model_path, cli.ctx_len, cli.device)?;
+    let mmproj_path = cli.mmproj.clone().or_else(|| auto_discover_mmproj(&model_path));
+    if let Some(ref mp) = mmproj_path {
+        eprintln!(
+            "[vision] loading projector: {}",
+            mp.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("mmproj.gguf")
+        );
+    }
+
+    let mut engine =
+        Engine::load_with_device_and_mmproj(&model_path, mmproj_path.as_deref(), cli.ctx_len, cli.device)?;
     let arch = engine.config().arch.clone();
 
     if cli.serve {
@@ -445,6 +512,95 @@ fn main() -> Result<(), String> {
     };
 
     let user_prompt = assemble_user_prompt(&cli.files, piped_stdin.as_deref(), cli.prompt.as_deref())?;
+
+    if !cli.images.is_empty() {
+        if !engine.has_vision() {
+            return Err(
+                "image input requires a compatible Gemma-3 mmproj GGUF (pass --mmproj <path>)"
+                    .to_string(),
+            );
+        }
+        let mut user_parts = Vec::with_capacity(cli.images.len() + 1);
+        for img_path in &cli.images {
+            let bytes = fs::read(img_path)
+                .map_err(|e| format!("failed to read image '{}': {e}", img_path.display()))?;
+            let (_, encoded) = engine.encode_image_bytes(&bytes)?;
+            eprintln!(
+                "[vision] encoded {} -> {} tokens in {:.1} ms",
+                img_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image"),
+                encoded.n_tokens,
+                encoded.encode_ms
+            );
+            user_parts.push(ContentPart::ImageBytes(bytes));
+        }
+        user_parts.push(ContentPart::Text(user_prompt));
+
+        let mut messages = Vec::new();
+        if !cli.system.is_empty() {
+            messages.push(("system".to_string(), vec![ContentPart::Text(cli.system.clone())]));
+        }
+        messages.push(("user".to_string(), user_parts));
+        let segments: Vec<PromptSegment> = engine.build_multimodal_segments(&arch, &messages)?;
+
+        if cli.verify {
+            let vanilla_cfg = GenerationConfig {
+                mode: GenerationMode::Vanilla,
+                max_new_tokens: max_tokens,
+                min_match_len: cli.min_match_len,
+                max_draft_len: cli.max_draft_len,
+                sampling: SamplingParams::default(),
+            };
+            let spec_cfg = GenerationConfig {
+                mode: GenerationMode::Spec,
+                ..vanilla_cfg.clone()
+            };
+            let vanilla = engine.generate_multimodal_events(&segments, &vanilla_cfg, |_| true);
+            let spec = engine.generate_multimodal_events(&segments, &spec_cfg, |_| true);
+            println!("{}\n", spec.text);
+            eprintln!("{}\n", vanilla.telemetry);
+            eprintln!("{}\n", spec.telemetry);
+            if vanilla.tokens == spec.tokens {
+                eprintln!(
+                    "LOSSLESS VERIFICATION: PASS ({} tokens match bit-for-bit)",
+                    spec.tokens.len()
+                );
+                return Ok(());
+            } else {
+                return Err(format!(
+                    "LOSSLESS VERIFICATION: FAIL (vanilla len {} vs spec len {})",
+                    vanilla.tokens.len(),
+                    spec.tokens.len()
+                ));
+            }
+        }
+
+        let cfg = GenerationConfig {
+            mode: cli.mode,
+            max_new_tokens: max_tokens,
+            min_match_len: cli.min_match_len,
+            max_draft_len: cli.max_draft_len,
+            sampling,
+        };
+        let out = if cli.no_stream {
+            let o = engine.generate_multimodal_events(&segments, &cfg, |_| true);
+            println!("{}", o.text);
+            o
+        } else {
+            let o = engine.generate_multimodal_events(&segments, &cfg, |ev| {
+                print!("{}", ev.text);
+                let _ = io::stdout().flush();
+                true
+            });
+            println!();
+            o
+        };
+        eprintln!("\n{}", out.telemetry);
+        return Ok(());
+    }
+
     let formatted = if cli.raw_prompt {
         user_prompt
     } else {

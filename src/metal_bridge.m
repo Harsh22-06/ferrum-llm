@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -35,14 +37,11 @@ static void copy_err(char *buf, size_t cap, const char *msg) {
 @implementation FerrumMetalContext
 @end
 
-@interface FerrumMetalCmd : NSObject
-@property(nonatomic, strong) id<MTLCommandBuffer> commandBuffer;
-@property(nonatomic, strong) id<MTLComputeCommandEncoder> encoder;
-@property(nonatomic, assign) void *lastPso;
-@end
-
-@implementation FerrumMetalCmd
-@end
+typedef struct {
+    CFTypeRef commandBuffer;
+    CFTypeRef encoder;
+    void *lastPso;
+} FerrumMetalCmd;
 
 void *ferrum_metal_create(const char *msl_source, char *err_buf, size_t err_cap) {
     @autoreleasepool {
@@ -102,7 +101,7 @@ void *ferrum_metal_create(const char *msl_source, char *err_buf, size_t err_cap)
         if (@available(macOS 15.0, *)) {
             MTLResidencySetDescriptor *rdesc = [[MTLResidencySetDescriptor alloc] init];
             rdesc.label = @"ferrum.llm.residency";
-            rdesc.initialCapacity = 32;
+            rdesc.initialCapacity = 64;
             NSError *rerr = nil;
             id<MTLResidencySet> rset = [device newResidencySetWithDescriptor:rdesc error:&rerr];
             if (rset) {
@@ -359,7 +358,10 @@ void *ferrum_metal_begin_cmd(void *ctx_ptr) {
     }
     @autoreleasepool {
         FerrumMetalContext *ctx = (__bridge FerrumMetalContext *)ctx_ptr;
-        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLCommandBuffer> cb = [ctx.queue commandBufferWithUnretainedReferences];
+        if (!cb) {
+            cb = [ctx.queue commandBuffer];
+        }
         if (!cb) {
             return NULL;
         }
@@ -368,11 +370,15 @@ void *ferrum_metal_begin_cmd(void *ctx_ptr) {
         if (!enc) {
             return NULL;
         }
-        FerrumMetalCmd *cmd = [[FerrumMetalCmd alloc] init];
-        cmd.commandBuffer = cb;
-        cmd.encoder = enc;
-        cmd.lastPso = NULL;
-        return (void *)CFBridgingRetain(cmd);
+        FerrumMetalCmd *cmd = (FerrumMetalCmd *)malloc(sizeof(FerrumMetalCmd));
+        if (!cmd) {
+            [enc endEncoding];
+            return NULL;
+        }
+        cmd->commandBuffer = CFBridgingRetain(cb);
+        cmd->encoder = CFBridgingRetain(enc);
+        cmd->lastPso = NULL;
+        return (void *)cmd;
     }
 }
 
@@ -380,8 +386,9 @@ void ferrum_metal_barrier(void *cmd_ptr) {
     if (!cmd_ptr) {
         return;
     }
-    FerrumMetalCmd *cmd = (__bridge FerrumMetalCmd *)cmd_ptr;
-    [cmd.encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    FerrumMetalCmd *cmd = (FerrumMetalCmd *)cmd_ptr;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)cmd->encoder;
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 void ferrum_metal_dispatch(
@@ -403,12 +410,12 @@ void ferrum_metal_dispatch(
     if (!cmd_ptr || !pso_ptr) {
         return;
     }
-    FerrumMetalCmd *cmd = (__bridge FerrumMetalCmd *)cmd_ptr;
-    id<MTLComputeCommandEncoder> enc = cmd.encoder;
-    if (pso_ptr != cmd.lastPso) {
+    FerrumMetalCmd *cmd = (FerrumMetalCmd *)cmd_ptr;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)cmd->encoder;
+    if (pso_ptr != cmd->lastPso) {
         id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)pso_ptr;
         [enc setComputePipelineState:pso];
-        cmd.lastPso = pso_ptr;
+        cmd->lastPso = pso_ptr;
     }
     if (num_bufs > 0 && num_bufs <= 8) {
         id<MTLBuffer> __unsafe_unretained mtlBufs[8];
@@ -437,15 +444,127 @@ int ferrum_metal_commit_and_wait(void *cmd_ptr, char *err_buf, size_t err_cap) {
         return -1;
     }
     @autoreleasepool {
-        FerrumMetalCmd *cmd = (FerrumMetalCmd *)CFBridgingRelease(cmd_ptr);
-        [cmd.encoder endEncoding];
-        [cmd.commandBuffer commit];
-        [cmd.commandBuffer waitUntilCompleted];
-        if (cmd.commandBuffer.status == MTLCommandBufferStatusError) {
-            NSError *err = cmd.commandBuffer.error;
+        FerrumMetalCmd *cmd = (FerrumMetalCmd *)cmd_ptr;
+        id<MTLComputeCommandEncoder> enc =
+            (id<MTLComputeCommandEncoder>)CFBridgingRelease(cmd->encoder);
+        id<MTLCommandBuffer> cb =
+            (id<MTLCommandBuffer>)CFBridgingRelease(cmd->commandBuffer);
+        free(cmd);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) {
+            NSError *err = cb.error;
             copy_err(err_buf, err_cap, err ? err.localizedDescription.UTF8String : "Metal execution error");
             return -1;
         }
+        return 0;
+    }
+}
+
+/// Decode an encoded image (PNG/JPEG/WebP/HEIC/TIFF/GIF) from memory via ImageIO,
+/// resize bilinearly (kCGInterpolationHigh) to target_w x target_h in sRGB RGBA8,
+/// and write planar CHW normalized f32 values: ((px / 255.0f) - mean[c]) / std[c].
+/// Returns 0 on success, -1 on failure.
+int ferrum_decode_image_rgb_f32(
+    const uint8_t *bytes,
+    size_t len,
+    uint32_t target_w,
+    uint32_t target_h,
+    const float *mean3,
+    const float *std3,
+    float *out_chw,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!bytes || len == 0 || target_w == 0 || target_h == 0 || !mean3 || !std3 || !out_chw) {
+        copy_err(err_buf, err_cap, "invalid arguments to ferrum_decode_image_rgb_f32");
+        return -1;
+    }
+    @autoreleasepool {
+        CFDataRef data = CFDataCreateWithBytesNoCopy(
+            kCFAllocatorDefault, bytes, (CFIndex)len, kCFAllocatorNull
+        );
+        if (!data) {
+            copy_err(err_buf, err_cap, "failed to wrap image bytes in CFData");
+            return -1;
+        }
+        CGImageSourceRef src = CGImageSourceCreateWithData(data, NULL);
+        CFRelease(data);
+        if (!src) {
+            copy_err(err_buf, err_cap, "ImageIO failed to open image source");
+            return -1;
+        }
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+        CFRelease(src);
+        if (!img) {
+            copy_err(err_buf, err_cap, "ImageIO failed to decode image frame 0");
+            return -1;
+        }
+
+        size_t w = (size_t)target_w;
+        size_t h = (size_t)target_h;
+        size_t stride = w * 4;
+        uint8_t *rgba = (uint8_t *)malloc(h * stride);
+        if (!rgba) {
+            CGImageRelease(img);
+            copy_err(err_buf, err_cap, "out of memory allocating RGBA decode buffer");
+            return -1;
+        }
+
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) {
+            cs = CGColorSpaceCreateDeviceRGB();
+        }
+        CGContextRef ctx = CGBitmapContextCreate(
+            rgba,
+            w,
+            h,
+            8,
+            stride,
+            cs,
+            (CGBitmapInfo)kCGImageAlphaPremultipliedLast | (CGBitmapInfo)kCGBitmapByteOrder32Big
+        );
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            free(rgba);
+            CGImageRelease(img);
+            copy_err(err_buf, err_cap, "failed to create CoreGraphics bitmap context");
+            return -1;
+        }
+
+        // Fill opaque white background first so transparent PNGs composite cleanly.
+        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+        CGContextFillRect(ctx, CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h));
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h), img);
+        CGContextRelease(ctx);
+        CGImageRelease(img);
+
+        size_t plane = w * h;
+        float inv255 = 1.0f / 255.0f;
+        float m0 = mean3[0], m1 = mean3[1], m2 = mean3[2];
+        float inv_s0 = 1.0f / std3[0], inv_s1 = 1.0f / std3[1], inv_s2 = 1.0f / std3[2];
+        float lut_r[256];
+        float lut_g[256];
+        float lut_b[256];
+        for (uint32_t v = 0; v < 256; v++) {
+            float fv = (float)v * inv255;
+            lut_r[v] = (fv - m0) * inv_s0;
+            lut_g[v] = (fv - m1) * inv_s1;
+            lut_b[v] = (fv - m2) * inv_s2;
+        }
+        float *r_plane = out_chw;
+        float *g_plane = out_chw + plane;
+        float *b_plane = out_chw + 2 * plane;
+
+        for (size_t i = 0; i < plane; i++) {
+            size_t p = i * 4;
+            r_plane[i] = lut_r[rgba[p]];
+            g_plane[i] = lut_g[rgba[p + 1]];
+            b_plane[i] = lut_b[rgba[p + 2]];
+        }
+        free(rgba);
         return 0;
     }
 }

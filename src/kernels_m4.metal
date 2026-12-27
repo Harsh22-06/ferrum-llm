@@ -268,9 +268,17 @@ kernel void NAME( \
 }
 
 #define DEQUANT_F16_BODY { \
-    for (uint l = 0u; l < 16u; ++l) { \
-        uint k = k_pos + l; \
-        sw_dst[l] = (k < p.cols) ? half(read_f16_le(wr + k * 2u)) : 0.0h; \
+    if (k_pos + 16u <= p.cols) { \
+        device const packed_half4 *src4 = (device const packed_half4 *)(wr + k_pos * 2u); \
+        sw4[0] = half4(src4[0]); \
+        sw4[1] = half4(src4[1]); \
+        sw4[2] = half4(src4[2]); \
+        sw4[3] = half4(src4[3]); \
+    } else { \
+        for (uint l = 0u; l < 16u; ++l) { \
+            uint k = k_pos + l; \
+            sw_dst[l] = (k < p.cols) ? half(read_f16_le(wr + k * 2u)) : 0.0h; \
+        } \
     } \
 }
 
@@ -288,6 +296,82 @@ kernel void NAME( \
     } \
 }
 
+// Direct-tensor Metal 4 FP16 GEMM (zero threadgroup staging, zero K-loop, zero barriers).
+// Hardware mpp::tensor_ops::matmul2d tiles K natively on Apple M5 Neural Accelerators.
+#define DEFINE_MATMUL_TENSOR_F16_DIRECT(NAME, BM, BN, OUT_TYPE, STORE_BODY) \
+kernel void NAME( \
+    device const uchar *w [[buffer(0)]], \
+    device const half *x [[buffer(1)]], \
+    device const float *bias [[buffer(2)]], \
+    device OUT_TYPE *out [[buffer(3)]], \
+    constant MatmulParams &p [[buffer(4)]], \
+    uint2 tg_id [[threadgroup_position_in_grid]] \
+) { \
+    uint r0 = tg_id.x * (BM); \
+    uint b0 = tg_id.y * (BN); \
+    if (r0 >= p.rows || b0 >= p.batch) return; \
+    int valid_r = min(int(BM), int(p.rows - r0)); \
+    int valid_b = min(int(BN), int(p.batch - b0)); \
+    constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor( \
+        (BN), (BM), static_cast<int>(dynamic_extent), \
+        false, true, true, \
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply \
+    ); \
+    mpp::tensor_ops::matmul2d<mm_desc, execution_simdgroups<4>> mm; \
+    device half *x_nc = (device half *)x; \
+    device half *w_h = (device half *)w; \
+    auto tX = tensor( \
+        x_nc + ulong(b0) * ulong(p.cols), \
+        dextents<int32_t, 2>(int(p.cols), valid_b), \
+        array<int, 2>({1, int(p.cols)}) \
+    ); \
+    auto tW = tensor( \
+        w_h + ulong(r0) * ulong(p.cols), \
+        dextents<int32_t, 2>(int(p.cols), valid_r), \
+        array<int, 2>({1, int(p.cols)}) \
+    ); \
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>(); \
+    mm.run(tX, tW, cT); \
+    STORE_BODY \
+}
+
+#define STORE_F32_CT { \
+    if (p.has_bias != 0u) { \
+        _Pragma("clang loop unroll(full)") \
+        for (uint16_t i = 0u; i < cT.get_capacity(); ++i) { \
+            if (cT.is_valid_element(i)) { \
+                auto idx = cT.get_multidimensional_index(i); \
+                uint r = r0 + uint(idx[0]); \
+                if (r < p.rows) { \
+                    cT[i] += bias[r]; \
+                } \
+            } \
+        } \
+    } \
+    auto tC = tensor( \
+        out + ulong(b0) * ulong(p.rows) + ulong(r0), \
+        dextents<int32_t, 2>(valid_r, valid_b), \
+        array<int, 2>({1, int(p.rows)}) \
+    ); \
+    cT.store(tC); \
+}
+
+#define STORE_F16_CT { \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) { \
+        if (cT.is_valid_element(i)) { \
+            auto idx = cT.get_multidimensional_index(i); \
+            uint r = r0 + uint(idx[0]); \
+            uint b = b0 + uint(idx[1]); \
+            if (r < p.rows && b < p.batch) { \
+                float v = cT[i]; \
+                if (p.has_bias != 0u) v += bias[r]; \
+                out[ulong(b) * ulong(p.rows) + ulong(r)] = half(v); \
+            } \
+        } \
+    } \
+}
+
 // Tile 64x64: BK=32 (32-weight quants & floats), BK=64 (256-weight K-quants)
 DEFINE_MATMUL_TENSOR(matmul_tensor_q4_0_t64, 64, 64, 32, 32,                                (p.cols / 32u) * 18u,  DEQUANT_Q4_0_BODY)
 DEFINE_MATMUL_TENSOR(matmul_tensor_q8_0_t64, 64, 64, 32, 32,                                (p.cols / 32u) * 34u,  DEQUANT_Q8_0_BODY)
@@ -295,7 +379,7 @@ DEFINE_MATMUL_TENSOR(matmul_tensor_q5_0_t64, 64, 64, 32, 32,                    
 DEFINE_MATMUL_TENSOR(matmul_tensor_q4_k_t64, 64, 64, 64, 64,                                (p.cols / 256u) * 144u, DEQUANT_Q4_K_BODY)
 DEFINE_MATMUL_TENSOR(matmul_tensor_q5_k_t64, 64, 64, 64, 64,                                (p.cols / 256u) * 176u, DEQUANT_Q5_K_BODY)
 DEFINE_MATMUL_TENSOR(matmul_tensor_q6_k_t64, 64, 64, 64, 64,                                (p.cols / 256u) * 210u, DEQUANT_Q6_K_BODY)
-DEFINE_MATMUL_TENSOR(matmul_tensor_f16_t64,  64, 64, 32, static_cast<int>(dynamic_extent),  p.cols * 2u,           DEQUANT_F16_BODY)
+DEFINE_MATMUL_TENSOR_F16_DIRECT(matmul_tensor_f16_t64,  64, 64, float, STORE_F32_CT)
 DEFINE_MATMUL_TENSOR(matmul_tensor_bf16_t64, 64, 64, 32, static_cast<int>(dynamic_extent),  p.cols * 2u,           DEQUANT_BF16_BODY)
 DEFINE_MATMUL_TENSOR(matmul_tensor_f32_t64,  64, 64, 32, static_cast<int>(dynamic_extent),  p.cols * 4u,           DEQUANT_F32_BODY)
 
@@ -306,7 +390,8 @@ DEFINE_MATMUL_TENSOR(matmul_tensor_q5_0_t128, 64, 128, 32, 32,                  
 DEFINE_MATMUL_TENSOR(matmul_tensor_q4_k_t128, 64, 128, 64, 64,                               (p.cols / 256u) * 144u, DEQUANT_Q4_K_BODY)
 DEFINE_MATMUL_TENSOR(matmul_tensor_q5_k_t128, 64, 128, 64, 64,                               (p.cols / 256u) * 176u, DEQUANT_Q5_K_BODY)
 DEFINE_MATMUL_TENSOR(matmul_tensor_q6_k_t128, 64, 128, 64, 64,                               (p.cols / 256u) * 210u, DEQUANT_Q6_K_BODY)
-DEFINE_MATMUL_TENSOR(matmul_tensor_f16_t128,  64, 128, 32, static_cast<int>(dynamic_extent), p.cols * 2u,           DEQUANT_F16_BODY)
+DEFINE_MATMUL_TENSOR_F16_DIRECT(matmul_tensor_f16_t128,         64, 128, float, STORE_F32_CT)
+DEFINE_MATMUL_TENSOR_F16_DIRECT(matmul_tensor_f16_t128_out_f16, 64, 128, half,  STORE_F16_CT)
 DEFINE_MATMUL_TENSOR(matmul_tensor_bf16_t128, 64, 128, 32, static_cast<int>(dynamic_extent), p.cols * 2u,           DEQUANT_BF16_BODY)
 DEFINE_MATMUL_TENSOR(matmul_tensor_f32_t128,  64, 128, 32, static_cast<int>(dynamic_extent), p.cols * 4u,           DEQUANT_F32_BODY)
 
@@ -328,6 +413,7 @@ struct AttnParams {
     uint window_size;
     float scale;
     float softcap;
+    uint bidir_end;
 };
 
 #define DEFINE_FA_TENSOR(NAME, BQ, DK) \
@@ -349,6 +435,9 @@ kernel void NAME( \
     uint heads_per_kv = p.n_heads / p.n_kv_heads; \
     uint kv_h = h / heads_per_kv; \
     uint max_pos_tg = p.start_pos + min(p.batch - 1u, b0 + (BQ) - 1u); \
+    if (p.bidir_end > 0u && (p.start_pos + b0) < p.bidir_end) { \
+        max_pos_tg = max(max_pos_tg, p.bidir_end - 1u); \
+    } \
     uint min_kv_tg = (p.window_size > 0u && (p.start_pos + b0 + 1u) > p.window_size) \
         ? (p.start_pos + b0 + 1u - p.window_size) \
         : 0u; \
@@ -410,11 +499,13 @@ kernel void NAME( \
             uint qr = simd_id * ROWS_PER_SG + r; \
             uint b = b0 + qr; \
             uint pos = p.start_pos + b; \
-            uint t_start_q = (p.window_size > 0u && (pos + 1u) > p.window_size) \
-                ? (pos + 1u - p.window_size) \
+            uint max_k = (p.bidir_end > 0u && pos < p.bidir_end) ? max(pos, p.bidir_end - 1u) : pos; \
+            uint seq_len_q = max_k + 1u; \
+            uint t_start_q = (p.window_size > 0u && seq_len_q > p.window_size) \
+                ? (seq_len_q - p.window_size) \
                 : 0u; \
-            if (b < p.batch && kv0 <= pos && (kv0 + 32u) > t_start_q) { \
-                bool valid_col = (int(lane) < kv_len) && (kv0 + lane <= pos) && (kv0 + lane >= t_start_q); \
+            if (b < p.batch && kv0 <= max_k && (kv0 + 32u) > t_start_q) { \
+                bool valid_col = (int(lane) < kv_len) && (kv0 + lane <= max_k) && (kv0 + lane >= t_start_q); \
                 float s = valid_col ? sh_s[qr * 32u + lane] : -FLT_MAX; \
                 if (valid_col && p.softcap > 0.0f) { \
                     s = p.softcap * tanh(clamp(s / p.softcap, -10.0f, 10.0f)); \
@@ -470,3 +561,496 @@ kernel void NAME( \
 DEFINE_FA_TENSOR(fa_tensor_d64,  32, 64)
 DEFINE_FA_TENSOR(fa_tensor_d128, 32, 128)
 DEFINE_FA_TENSOR(fa_tensor_d256, 16, 256)
+
+// ============================================================================
+// Metal 4 Tensor Core Bidirectional ViT FlashAttention (head_dim=72 -> pad 80)
+// grid: (n_heads, ceil(seq_len / 32), 1), tg: (32, 4, 1)
+// Computes S = Q_scaled * K^T and O += P * V on M5 Neural Accelerators.
+// ============================================================================
+
+struct VitAttnParams {
+    uint seq_len;
+    uint n_heads;
+    uint head_dim;
+    uint hidden_dim;
+    float scale;
+};
+
+kernel void fa_vit_tensor_d72(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant VitAttnParams &p [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BQ = 32u;
+    constexpr uint BKV = 32u;
+    constexpr uint DK_PAD = 80u;
+    constexpr uint DK_PAD4 = DK_PAD / 4u; // 20 half4s (cols 0..17 valid, 18..19 zero-padded)
+    constexpr uint DK_VAL4 = 18u;         // 72 / 4
+    constexpr uint ROWS_PER_SG = BQ / 4u; // 8
+
+    uint b0 = tg_id.y * BQ;
+    if (b0 >= p.seq_len) return;
+    uint h = tg_id.x;
+    uint hidden4 = p.hidden_dim >> 2;
+    ulong head_off4 = ulong(h) * ulong(DK_VAL4);
+
+    // 21.25 KB total threadgroup memory.
+    threadgroup half sh_q[BQ * DK_PAD];
+    threadgroup half sh_k[BKV * DK_PAD];
+    threadgroup half sh_v[BKV * DK_PAD];
+    threadgroup float sh_s[BQ * BKV];
+    threadgroup half sh_p[BQ * BKV];
+    threadgroup float sh_rescale[BQ];
+    threadgroup float sh_inv_l[BQ];
+
+    device const float4 *q4_base = (device const float4 *)q + head_off4;
+    device const float4 *k4_base = (device const float4 *)k + head_off4;
+    device const float4 *v4_base = (device const float4 *)v + head_off4;
+
+    constexpr uint ITEMS4 = BQ * DK_PAD4; // 640
+    for (uint i = tid; i < ITEMS4; i += 128u) {
+        uint qr = i / DK_PAD4;
+        uint d4 = i % DK_PAD4;
+        threadgroup half4 *dst = (threadgroup half4 *)(sh_q + qr * DK_PAD);
+        if (b0 + qr < p.seq_len && d4 < DK_VAL4) {
+            dst[d4] = half4(q4_base[ulong(b0 + qr) * ulong(hidden4) + d4] * p.scale);
+        } else {
+            dst[d4] = half4(0.0h);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
+        int(BQ), int(BKV), int(DK_PAD), false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+        int(BQ), int(DK_PAD), int(BKV), false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<qk_desc, execution_simdgroups<4>> mm_qk;
+    mpp::tensor_ops::matmul2d<pv_desc, execution_simdgroups<4>> mm_pv;
+
+    auto tQ = tensor(sh_q, dextents<int32_t, 2>(int(DK_PAD), int(BQ)), array<int, 2>({1, int(DK_PAD)}));
+    auto tK = tensor(sh_k, dextents<int32_t, 2>(int(DK_PAD), int(BKV)), array<int, 2>({1, int(DK_PAD)}));
+    auto tS = tensor(sh_s, dextents<int32_t, 2>(int(BKV), int(BQ)), array<int, 2>({1, int(BKV)}));
+    auto tP = tensor(sh_p, dextents<int32_t, 2>(int(BKV), int(BQ)), array<int, 2>({1, int(BKV)}));
+    auto tV = tensor(sh_v, dextents<int32_t, 2>(int(DK_PAD), int(BKV)), array<int, 2>({1, int(DK_PAD)}));
+
+    auto oT = mm_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0u; i < oT.get_capacity(); ++i) {
+        if (oT.is_valid_element(i)) {
+            oT[i] = 0.0f;
+        }
+    }
+
+    float m_row[ROWS_PER_SG];
+    float l_row[ROWS_PER_SG];
+    for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        m_row[r] = 0.0f;
+        l_row[r] = 0.0f;
+    }
+
+    for (uint kv0 = 0u; kv0 < p.seq_len; kv0 += BKV) {
+        for (uint i = tid; i < ITEMS4; i += 128u) {
+            uint kr = i / DK_PAD4;
+            uint d4 = i % DK_PAD4;
+            threadgroup half4 *kd = (threadgroup half4 *)(sh_k + kr * DK_PAD);
+            threadgroup half4 *vd = (threadgroup half4 *)(sh_v + kr * DK_PAD);
+            if (kv0 + kr < p.seq_len && d4 < DK_VAL4) {
+                ulong off4 = ulong(kv0 + kr) * ulong(hidden4) + d4;
+                kd[d4] = half4(k4_base[off4]);
+                vd[d4] = half4(v4_base[off4]);
+            } else {
+                kd[d4] = half4(0.0h);
+                vd[d4] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        mm_qk.run(tQ, tK, tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool valid_col = (kv0 + lane) < p.seq_len;
+        for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            uint qr = simd_id * ROWS_PER_SG + r;
+            if (b0 + qr < p.seq_len) {
+                float s = valid_col ? sh_s[qr * BKV + lane] : -FLT_MAX;
+                float tile_max = simd_max(s);
+                float m_new = (l_row[r] == 0.0f) ? tile_max : max(m_row[r], tile_max);
+                float alpha = (l_row[r] == 0.0f) ? 0.0f : exp(m_row[r] - m_new);
+                float p_val = valid_col ? exp(s - m_new) : 0.0f;
+                float tile_sum = simd_sum(p_val);
+                l_row[r] = fma(l_row[r], alpha, tile_sum);
+                m_row[r] = m_new;
+                sh_p[qr * BKV + lane] = half(p_val);
+                if (lane == 0u) sh_rescale[qr] = alpha;
+            } else {
+                sh_p[qr * BKV + lane] = 0.0h;
+                if (lane == 0u) sh_rescale[qr] = 1.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (kv0 > 0u) {
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0u; i < oT.get_capacity(); ++i) {
+                if (oT.is_valid_element(i)) {
+                    oT[i] *= sh_rescale[oT.get_multidimensional_index(i)[1]];
+                }
+            }
+        }
+
+        mm_pv.run(tP, tV, oT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (lane == 0u) {
+        for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            sh_inv_l[simd_id * ROWS_PER_SG + r] = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0u; i < oT.get_capacity(); ++i) {
+        if (oT.is_valid_element(i)) {
+            auto idx = oT.get_multidimensional_index(i);
+            uint qr = uint(idx[1]);
+            uint d = uint(idx[0]);
+            if (b0 + qr < p.seq_len && d < 72u) {
+                out[ulong(b0 + qr) * ulong(p.hidden_dim) + ulong(h) * 72ul + d] =
+                    oT[i] * sh_inv_l[qr];
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Metal 4 v5 ViT Bidirectional FlashAttention (BQ=32, BKV=64, DK=72)
+// grid: (n_heads, ceil(seq_len / 32), 1), tg: (32, 4, 1)
+// `fa_vit_tensor_d72_h`: direct device `half` tensor reads for Q/K/V (ZERO sh_q/sh_k/sh_v,
+// 12.25 KB SMEM, zero register spill, 64 KV tokens/step, 1-cycle exp2).
+// `fa_vit_tensor_d72_f16`: F32 Q/K/V -> F16 out fallback (BQ=32, BKV=32).
+// ============================================================================
+
+kernel void fa_vit_tensor_d72_h(
+    device const half *q [[buffer(0)]],
+    device const half *k [[buffer(1)]],
+    device const half *v [[buffer(2)]],
+    device half *out [[buffer(3)]],
+    constant VitAttnParams &p [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BQ = 32u;
+    constexpr uint BKV = 128u;
+    constexpr uint DK = 72u;
+    constexpr uint ROWS_PER_SG = BQ / 4u; // 8
+
+    uint b0 = tg_id.y * BQ;
+    if (b0 >= p.seq_len) return;
+    int valid_q = min(int(BQ), int(p.seq_len - b0));
+    uint h = tg_id.x;
+    float scale_log2 = p.scale * 1.4426950408889634f;
+
+    // 16.25 KB total SMEM: sh_p aliases sh_s (row-disjoint across simdgroups, synced by simd_max).
+    threadgroup float sh_s[BQ * BKV];
+    threadgroup half *sh_p = (threadgroup half *)sh_s;
+    threadgroup float sh_rescale[BQ];
+    threadgroup float sh_inv_l[BQ];
+
+    device half *q_head = (device half *)(q + ulong(h) * ulong(DK));
+    device half *k_head = (device half *)(k + ulong(h) * ulong(DK));
+    device half *v_head = (device half *)(v + ulong(h) * ulong(DK));
+
+    constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
+        int(BQ), int(BKV), static_cast<int>(dynamic_extent), false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+        int(BQ), int(DK), int(BKV), false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<qk_desc, execution_simdgroups<4>> mm_qk;
+    mpp::tensor_ops::matmul2d<pv_desc, execution_simdgroups<4>> mm_pv;
+
+    auto tQ = tensor(
+        q_head + ulong(b0) * ulong(p.hidden_dim),
+        dextents<int32_t, 2>(int(DK), valid_q),
+        array<int, 2>({1, int(p.hidden_dim)})
+    );
+    auto tS = tensor(sh_s, dextents<int32_t, 2>(int(BKV), int(BQ)), array<int, 2>({1, int(BKV)}));
+    auto tP = tensor(sh_p, dextents<int32_t, 2>(int(BKV), int(BQ)), array<int, 2>({1, int(BKV * 2u)}));
+    auto tV_proto = tensor(v_head, dextents<int32_t, 2>(int(DK), int(BKV)), array<int, 2>({1, int(p.hidden_dim)}));
+
+    auto oT = mm_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tV_proto), float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0u; i < oT.get_capacity(); ++i) {
+        if (oT.is_valid_element(i)) {
+            oT[i] = 0.0f;
+        }
+    }
+
+    float m_row[ROWS_PER_SG];
+    float l_row[ROWS_PER_SG];
+    for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        m_row[r] = 0.0f;
+        l_row[r] = 0.0f;
+    }
+
+    for (uint kv0 = 0u; kv0 < p.seq_len; kv0 += BKV) {
+        int kv_len = min(int(BKV), int(p.seq_len - kv0));
+        auto tK = tensor(
+            k_head + ulong(kv0) * ulong(p.hidden_dim),
+            dextents<int32_t, 2>(int(DK), kv_len),
+            array<int, 2>({1, int(p.hidden_dim)})
+        );
+        mm_qk.run(tQ, tK, tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool v0 = int(lane) < kv_len;
+        bool v1 = int(lane + 32u) < kv_len;
+        bool v2 = int(lane + 64u) < kv_len;
+        bool v3 = int(lane + 96u) < kv_len;
+        for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            uint qr = simd_id * ROWS_PER_SG + r;
+            uint s_off = qr * BKV + lane;
+            uint p_off = qr * (BKV * 2u) + lane;
+            if (b0 + qr < p.seq_len) {
+                float s0 = v0 ? (sh_s[s_off]       * scale_log2) : -FLT_MAX;
+                float s1 = v1 ? (sh_s[s_off + 32u] * scale_log2) : -FLT_MAX;
+                float s2 = v2 ? (sh_s[s_off + 64u] * scale_log2) : -FLT_MAX;
+                float s3 = v3 ? (sh_s[s_off + 96u] * scale_log2) : -FLT_MAX;
+                float tile_max = simd_max(max(max(s0, s1), max(s2, s3)));
+                float m_new = (l_row[r] == 0.0f) ? tile_max : max(m_row[r], tile_max);
+                float alpha = (l_row[r] == 0.0f) ? 0.0f : exp2(m_row[r] - m_new);
+                float p0 = v0 ? exp2(s0 - m_new) : 0.0f;
+                float p1 = v1 ? exp2(s1 - m_new) : 0.0f;
+                float p2 = v2 ? exp2(s2 - m_new) : 0.0f;
+                float p3 = v3 ? exp2(s3 - m_new) : 0.0f;
+                float tile_sum = simd_sum((p0 + p1) + (p2 + p3));
+                l_row[r] = fma(l_row[r], alpha, tile_sum);
+                m_row[r] = m_new;
+                sh_p[p_off]       = half(p0);
+                sh_p[p_off + 32u] = half(p1);
+                sh_p[p_off + 64u] = half(p2);
+                sh_p[p_off + 96u] = half(p3);
+                if (lane == 0u) sh_rescale[qr] = alpha;
+            } else {
+                sh_p[p_off]       = 0.0h;
+                sh_p[p_off + 32u] = 0.0h;
+                sh_p[p_off + 64u] = 0.0h;
+                sh_p[p_off + 96u] = 0.0h;
+                if (lane == 0u) sh_rescale[qr] = 1.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (kv0 > 0u) {
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0u; i < oT.get_capacity(); ++i) {
+                if (oT.is_valid_element(i)) {
+                    oT[i] *= sh_rescale[oT.get_multidimensional_index(i)[1]];
+                }
+            }
+        }
+
+        auto tV = tensor(
+            v_head + ulong(kv0) * ulong(p.hidden_dim),
+            dextents<int32_t, 2>(int(DK), kv_len),
+            array<int, 2>({1, int(p.hidden_dim)})
+        );
+        mm_pv.run(tP, tV, oT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (lane == 0u) {
+        for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            sh_inv_l[simd_id * ROWS_PER_SG + r] = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0u; i < oT.get_capacity(); ++i) {
+        if (oT.is_valid_element(i)) {
+            auto idx = oT.get_multidimensional_index(i);
+            uint qr = uint(idx[1]);
+            uint d = uint(idx[0]);
+            if (b0 + qr < p.seq_len && d < DK) {
+                out[ulong(b0 + qr) * ulong(p.hidden_dim) + ulong(h) * ulong(DK) + d] =
+                    half(oT[i] * sh_inv_l[qr]);
+            }
+        }
+    }
+}
+
+kernel void fa_vit_tensor_d72_f16(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device half *out [[buffer(3)]],
+    constant VitAttnParams &p [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BQ = 32u;
+    constexpr uint BKV = 32u;
+    constexpr uint DK_PAD = 80u;
+    constexpr uint DK_PAD4 = DK_PAD / 4u;
+    constexpr uint DK_VAL4 = 18u;
+    constexpr uint ROWS_PER_SG = BQ / 4u;
+
+    uint b0 = tg_id.y * BQ;
+    if (b0 >= p.seq_len) return;
+    uint h = tg_id.x;
+    uint hidden4 = p.hidden_dim >> 2;
+    ulong head_off4 = ulong(h) * ulong(DK_VAL4);
+    float scale_log2 = p.scale * 1.4426950408889634f;
+
+    threadgroup half sh_q[BQ * DK_PAD];
+    threadgroup half sh_kv[BKV * DK_PAD];
+    threadgroup float sh_s[BQ * BKV];
+    threadgroup half sh_p[BQ * BKV];
+    threadgroup float sh_rescale[BQ];
+    threadgroup float sh_inv_l[BQ];
+
+    device const float4 *q4_base = (device const float4 *)q + head_off4;
+    device const float4 *k4_base = (device const float4 *)k + head_off4;
+    device const float4 *v4_base = (device const float4 *)v + head_off4;
+
+    constexpr uint ITEMS4 = BQ * DK_PAD4;
+    for (uint i = tid; i < ITEMS4; i += 128u) {
+        uint qr = i / DK_PAD4;
+        uint d4 = i % DK_PAD4;
+        threadgroup half4 *dst = (threadgroup half4 *)(sh_q + qr * DK_PAD);
+        if (b0 + qr < p.seq_len && d4 < DK_VAL4) {
+            dst[d4] = half4(q4_base[ulong(b0 + qr) * ulong(hidden4) + d4] * scale_log2);
+        } else {
+            dst[d4] = half4(0.0h);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
+        int(BQ), int(BKV), int(DK_PAD), false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+    );
+    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+        int(BQ), int(DK_PAD), int(BKV), false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<qk_desc, execution_simdgroups<4>> mm_qk;
+    mpp::tensor_ops::matmul2d<pv_desc, execution_simdgroups<4>> mm_pv;
+
+    auto tQ  = tensor(sh_q,  dextents<int32_t, 2>(int(DK_PAD), int(BQ)),  array<int, 2>({1, int(DK_PAD)}));
+    auto tKV = tensor(sh_kv, dextents<int32_t, 2>(int(DK_PAD), int(BKV)), array<int, 2>({1, int(DK_PAD)}));
+    auto tS  = tensor(sh_s,  dextents<int32_t, 2>(int(BKV),    int(BQ)),  array<int, 2>({1, int(BKV)}));
+    auto tP  = tensor(sh_p,  dextents<int32_t, 2>(int(BKV),    int(BQ)),  array<int, 2>({1, int(BKV)}));
+
+    auto oT = mm_pv.get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0u; i < oT.get_capacity(); ++i) {
+        if (oT.is_valid_element(i)) {
+            oT[i] = 0.0f;
+        }
+    }
+
+    float m_row[ROWS_PER_SG];
+    float l_row[ROWS_PER_SG];
+    for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        m_row[r] = 0.0f;
+        l_row[r] = 0.0f;
+    }
+
+    for (uint kv0 = 0u; kv0 < p.seq_len; kv0 += BKV) {
+        for (uint i = tid; i < ITEMS4; i += 128u) {
+            uint kr = i / DK_PAD4;
+            uint d4 = i % DK_PAD4;
+            threadgroup half4 *kd = (threadgroup half4 *)(sh_kv + kr * DK_PAD);
+            if (kv0 + kr < p.seq_len && d4 < DK_VAL4) {
+                kd[d4] = half4(k4_base[ulong(kv0 + kr) * ulong(hidden4) + d4]);
+            } else {
+                kd[d4] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        mm_qk.run(tQ, tKV, tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool valid_col = (kv0 + lane) < p.seq_len;
+        for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            uint qr = simd_id * ROWS_PER_SG + r;
+            if (b0 + qr < p.seq_len) {
+                float s = valid_col ? sh_s[qr * BKV + lane] : -FLT_MAX;
+                float tile_max = simd_max(s);
+                float m_new = (l_row[r] == 0.0f) ? tile_max : max(m_row[r], tile_max);
+                float alpha = (l_row[r] == 0.0f) ? 0.0f : exp2(m_row[r] - m_new);
+                float p_val = valid_col ? exp2(s - m_new) : 0.0f;
+                float tile_sum = simd_sum(p_val);
+                l_row[r] = fma(l_row[r], alpha, tile_sum);
+                m_row[r] = m_new;
+                sh_p[qr * BKV + lane] = half(p_val);
+                if (lane == 0u) sh_rescale[qr] = alpha;
+            } else {
+                sh_p[qr * BKV + lane] = 0.0h;
+                if (lane == 0u) sh_rescale[qr] = 1.0f;
+            }
+        }
+        for (uint i = tid; i < ITEMS4; i += 128u) {
+            uint kr = i / DK_PAD4;
+            uint d4 = i % DK_PAD4;
+            threadgroup half4 *vd = (threadgroup half4 *)(sh_kv + kr * DK_PAD);
+            if (kv0 + kr < p.seq_len && d4 < DK_VAL4) {
+                vd[d4] = half4(v4_base[ulong(kv0 + kr) * ulong(hidden4) + d4]);
+            } else {
+                vd[d4] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (kv0 > 0u) {
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0u; i < oT.get_capacity(); ++i) {
+                if (oT.is_valid_element(i)) {
+                    oT[i] *= sh_rescale[oT.get_multidimensional_index(i)[1]];
+                }
+            }
+        }
+
+        mm_pv.run(tP, tKV, oT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (lane == 0u) {
+        for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+            sh_inv_l[simd_id * ROWS_PER_SG + r] = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0u; i < oT.get_capacity(); ++i) {
+        if (oT.is_valid_element(i)) {
+            auto idx = oT.get_multidimensional_index(i);
+            uint qr = uint(idx[1]);
+            uint d = uint(idx[0]);
+            if (b0 + qr < p.seq_len && d < 72u) {
+                out[ulong(b0 + qr) * ulong(p.hidden_dim) + ulong(h) * 72ul + d] =
+                    half(oT[i] * sh_inv_l[qr]);
+            }
+        }
+    }
+}

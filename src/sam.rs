@@ -164,9 +164,12 @@ impl SuffixAutomaton {
         }
     }
 
-    /// Propose up to `max_draft_len` continuation tokens if the current suffix
-    /// matches an earlier occurrence of length at least `min_match_len`.
-    pub fn propose_draft(&self, max_draft_len: usize, min_match_len: usize) -> Option<DraftProposal> {
+    /// Zero-allocation suffix continuation lookup returning `(draft_slice, match_len, source_endpos)`.
+    pub fn propose_draft_slice(
+        &self,
+        max_draft_len: usize,
+        min_match_len: usize,
+    ) -> Option<(&[u32], usize, usize)> {
         if max_draft_len == 0 || self.tokens.is_empty() {
             return None;
         }
@@ -194,23 +197,31 @@ impl SuffixAutomaton {
         }
 
         let end = start.saturating_add(max_draft_len).min(self.tokens.len());
+        Some((&self.tokens[start..end], st.len, source_endpos))
+    }
+
+    /// Propose up to `max_draft_len` continuation tokens if the current suffix
+    /// matches an earlier occurrence of length at least `min_match_len`.
+    pub fn propose_draft(&self, max_draft_len: usize, min_match_len: usize) -> Option<DraftProposal> {
+        let (slice, match_len, source_endpos) =
+            self.propose_draft_slice(max_draft_len, min_match_len)?;
         Some(DraftProposal {
-            tokens: self.tokens[start..end].to_vec(),
-            match_len: st.len,
+            tokens: slice.to_vec(),
+            match_len,
             source_endpos,
         })
     }
 
-    /// Propose continuation tokens using confidence-gated draft lengths:
+    /// Zero-allocation confidence-gated draft lookup returning `(draft_slice, match_len, source_endpos)`:
     /// - match length 0..=1 -> up to 2 tokens
     /// - match length 2..=3 -> up to 4 tokens
     /// - match length 4..=7 -> up to 8 tokens
     /// - match length 8+    -> up to `max_cap` tokens
-    pub fn propose_adaptive_draft(
+    pub fn propose_adaptive_draft_slice(
         &self,
         min_match_len: usize,
         max_cap: usize,
-    ) -> Option<DraftProposal> {
+    ) -> Option<(&[u32], usize, usize)> {
         if max_cap == 0 || self.tokens.is_empty() {
             return None;
         }
@@ -233,7 +244,26 @@ impl SuffixAutomaton {
         }
         .min(max_cap);
 
-        self.propose_draft(target_len, min_match_len)
+        self.propose_draft_slice(target_len, min_match_len)
+    }
+
+    /// Propose continuation tokens using confidence-gated draft lengths:
+    /// - match length 0..=1 -> up to 2 tokens
+    /// - match length 2..=3 -> up to 4 tokens
+    /// - match length 4..=7 -> up to 8 tokens
+    /// - match length 8+    -> up to `max_cap` tokens
+    pub fn propose_adaptive_draft(
+        &self,
+        min_match_len: usize,
+        max_cap: usize,
+    ) -> Option<DraftProposal> {
+        let (slice, match_len, source_endpos) =
+            self.propose_adaptive_draft_slice(min_match_len, max_cap)?;
+        Some(DraftProposal {
+            tokens: slice.to_vec(),
+            match_len,
+            source_endpos,
+        })
     }
 
     /// Number of tokens ingested into the automaton.
@@ -378,6 +408,12 @@ mod tests {
         // Respects smaller max_cap
         let p8_cap = s8.propose_adaptive_draft(2, 6).unwrap();
         assert_eq!(p8_cap.tokens.len(), 6);
+
+        // Zero-allocation slice API matches allocating API identically.
+        let (sl, mlen, endpos) = s8.propose_adaptive_draft_slice(2, 6).unwrap();
+        assert_eq!(sl, p8_cap.tokens.as_slice());
+        assert_eq!(mlen, p8_cap.match_len);
+        assert_eq!(endpos, p8_cap.source_endpos);
     }
 
     #[test]

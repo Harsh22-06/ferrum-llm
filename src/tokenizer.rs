@@ -209,6 +209,8 @@ impl Tokenizer {
             "<eos>",
             "<start_of_turn>",
             "<end_of_turn>",
+            "<start_of_image>",
+            "<end_of_image>",
             "<think>",
             "</think>",
             "[INST]",
@@ -1036,6 +1038,25 @@ mod tests {
         assert_eq!(dec.push(&tok, bytes[2] as u32, true), "");
         assert_eq!(dec.push(&tok, bytes[3] as u32, true), "🦀");
         assert_eq!(dec.flush(), "");
+    }
+
+    #[test]
+    fn image_boundary_tags_encode_as_single_special_tokens() {
+        let (b2c, _) = build_byte_unicode_tables();
+        let mut vocab: Vec<String> = (0u8..=255).map(|b| b2c[b as usize].to_string()).collect();
+        let mut types = vec![1i32; 256];
+        let soi_id = vocab.len() as u32;
+        vocab.push("<start_of_image>".to_string());
+        types.push(3);
+        let eoi_id = vocab.len() as u32;
+        vocab.push("<end_of_image>".to_string());
+        types.push(3);
+
+        let tok = Tokenizer::from_parts(vocab, &[], types, None, None, false, false).unwrap();
+        let encoded = tok.encode("<start_of_image><end_of_image>", false);
+        assert_eq!(encoded, vec![soi_id, eoi_id]);
+        assert!(tok.is_special_token(soi_id));
+        assert!(tok.is_special_token(eoi_id));
     }
 
     #[test]

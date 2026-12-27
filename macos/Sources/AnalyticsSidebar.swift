@@ -187,22 +187,42 @@ struct AnalyticsSidebar: View {
                             .lineLimit(1)
                     }
 
+                    let ctxRatio = Double(h.kvUsed) / Double(max(1, h.maxCtx))
+                    let isCtxCritical = ctxRatio >= 0.95
+                    let isCtxWarn = ctxRatio >= 0.85
+                    let ctxTint: Color = isCtxCritical
+                        ? Color(red: 0.96, green: 0.36, blue: 0.36)
+                        : (isCtxWarn ? Color(red: 0.96, green: 0.65, blue: 0.14) : Color.white.opacity(0.55))
+
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack {
+                        HStack(spacing: 5) {
                             Text("Context")
                                 .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(isCtxWarn ? ctxTint : .secondary)
+                            if isCtxWarn {
+                                Button("Reset") {
+                                    Task { await client.resetContext() }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(ctxTint)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(ctxTint.opacity(0.16), in: Capsule())
+                                .help("Reset KV cache (⌘K)")
+                            }
                             Spacer()
                             Text("\(h.kvUsed) / \(h.maxCtx)")
                                 .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .foregroundStyle(isCtxWarn ? ctxTint : .secondary)
                         }
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
                                 Capsule().fill(Color.white.opacity(0.08))
                                 Capsule()
-                                    .fill(Color.white.opacity(0.55))
-                                    .frame(width: geo.size.width * CGFloat(min(1.0, Double(h.kvUsed) / Double(max(1, h.maxCtx)))))
+                                    .fill(ctxTint)
+                                    .frame(width: geo.size.width * CGFloat(min(1.0, ctxRatio)))
                             }
                         }
                         .frame(height: 3)
@@ -287,6 +307,7 @@ private struct MetricTile: View {
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(value)
                     .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(accent)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)

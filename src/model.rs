@@ -345,6 +345,63 @@ impl Transformer {
     fn forward_hidden(&mut self, tokens: &[u32], start_pos: usize, kv_cache: &mut KVCache) {
         let batch = tokens.len();
         assert!(batch > 0, "forward_batch requires at least one token");
+        let hidden_dim = self.config.hidden_dim;
+        let q_dim = self.config.n_heads * self.config.head_dim;
+        let kv_dim = self.config.n_kv_heads * self.config.head_dim;
+        let ffn_dim = self.config.ffn_dim;
+        self.scratch
+            .ensure_capacity(batch, hidden_dim, q_dim, kv_dim, ffn_dim, start_pos + batch);
+        let embd_scale = self.config.embd_scale;
+        let raw = self.gguf.raw_data();
+        let embd_mat = self.token_embd.as_matrix(raw);
+        for (b, &tok_id) in tokens.iter().enumerate() {
+            embd_mat.dequantize_row(tok_id as usize, &mut self.scratch.hidden[b]);
+            if embd_scale != 1.0 {
+                for v in &mut self.scratch.hidden[b] {
+                    *v *= embd_scale;
+                }
+            }
+        }
+        self.forward_layers(batch, start_pos, 0, kv_cache);
+    }
+
+    fn forward_hidden_embeddings(
+        &mut self,
+        embs: &[f32],
+        start_pos: usize,
+        bidir_end: usize,
+        kv_cache: &mut KVCache,
+    ) -> usize {
+        let hidden_dim = self.config.hidden_dim;
+        assert_eq!(
+            embs.len() % hidden_dim,
+            0,
+            "embeddings length {} must be divisible by hidden_dim {hidden_dim}",
+            embs.len()
+        );
+        let batch = embs.len() / hidden_dim;
+        assert!(batch > 0, "forward_embeddings requires at least one embedding");
+        let q_dim = self.config.n_heads * self.config.head_dim;
+        let kv_dim = self.config.n_kv_heads * self.config.head_dim;
+        let ffn_dim = self.config.ffn_dim;
+        self.scratch
+            .ensure_capacity(batch, hidden_dim, q_dim, kv_dim, ffn_dim, start_pos + batch);
+        // Copy raw vision embeddings directly (no embd_scale!).
+        for b in 0..batch {
+            self.scratch.hidden[b][..hidden_dim]
+                .copy_from_slice(&embs[b * hidden_dim..(b + 1) * hidden_dim]);
+        }
+        self.forward_layers(batch, start_pos, bidir_end, kv_cache);
+        batch
+    }
+
+    fn forward_layers(
+        &mut self,
+        batch: usize,
+        start_pos: usize,
+        bidir_end: usize,
+        kv_cache: &mut KVCache,
+    ) {
         assert!(
             start_pos + batch <= kv_cache.max_seq_len(),
             "sequence length {} exceeds KV cache capacity {}",
@@ -356,31 +413,16 @@ impl Transformer {
         let n_heads = self.config.n_heads;
         let n_kv_heads = self.config.n_kv_heads;
         let head_dim = self.config.head_dim;
-        let q_dim = n_heads * head_dim;
-        let kv_dim = n_kv_heads * head_dim;
         let ffn_dim = self.config.ffn_dim;
         let eps = self.config.rms_norm_eps;
         let heads_per_kv = n_heads / n_kv_heads;
         let attn_scale = self.config.attn_scale;
         let attn_softcap = self.config.attn_logit_softcap;
-        let embd_scale = self.config.embd_scale;
         let rope_half = self.rope_inv_freqs.len();
         let can_quantize_acts = hidden_dim.is_multiple_of(32) && ffn_dim.is_multiple_of(32);
 
         self.ensure_rope_table(start_pos + batch);
-        self.scratch
-            .ensure_capacity(batch, hidden_dim, q_dim, kv_dim, ffn_dim, start_pos + batch);
-
         let raw = self.gguf.raw_data();
-        let embd_mat = self.token_embd.as_matrix(raw);
-        for (b, &tok_id) in tokens.iter().enumerate() {
-            embd_mat.dequantize_row(tok_id as usize, &mut self.scratch.hidden[b]);
-            if embd_scale != 1.0 {
-                for v in &mut self.scratch.hidden[b] {
-                    *v *= embd_scale;
-                }
-            }
-        }
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             // Pre-attention RMSNorm.
@@ -487,7 +529,12 @@ impl Transformer {
                     let h = bh % n_heads;
                     let kv_h = h / heads_per_kv;
                     let pos = start_pos + b;
-                    let seq_len = pos + 1;
+                    let max_k = if bidir_end > 0 && pos < bidir_end {
+                        pos.max(bidir_end - 1)
+                    } else {
+                        pos
+                    };
+                    let seq_len = max_k + 1;
                     let t_start = if layer_swa > 0 {
                         seq_len.saturating_sub(layer_swa)
                     } else {
@@ -535,7 +582,12 @@ impl Transformer {
             } else {
                 for b in 0..batch {
                     let pos = start_pos + b;
-                    let seq_len = pos + 1;
+                    let max_k = if bidir_end > 0 && pos < bidir_end {
+                        pos.max(bidir_end - 1)
+                    } else {
+                        pos
+                    };
+                    let seq_len = max_k + 1;
                     let t_start = if layer_swa > 0 {
                         seq_len.saturating_sub(layer_swa)
                     } else {
@@ -765,6 +817,80 @@ impl Transformer {
                 eps,
                 &mut self.scratch.norm_buf[0],
             );
+            batched_matmul_argmax(&out_mat, &[self.scratch.norm_buf[0].as_slice()])
+        }
+    }
+
+    /// Run a forward pass over pre-computed embeddings (e.g. vision soft tokens),
+    /// bypassing token lookup and `embd_scale`, with optional bidirectional span ending at `bidir_end`.
+    pub fn forward_embeddings(
+        &mut self,
+        embs: &[f32],
+        start_pos: usize,
+        bidir_end: usize,
+        kv_cache: &mut KVCache,
+        return_all_logits: bool,
+    ) -> Vec<Vec<f32>> {
+        let batch = self.forward_hidden_embeddings(embs, start_pos, bidir_end, kv_cache);
+        let eps = self.config.rms_norm_eps;
+        let out_mat = self.output.as_matrix(self.gguf.raw_data());
+        let vocab_size = out_mat.rows;
+        let final_cap = self.config.final_logit_softcap;
+
+        if return_all_logits {
+            for b in 0..batch {
+                rms_norm(&self.scratch.hidden[b], &self.output_norm, eps, &mut self.scratch.norm_buf[b]);
+            }
+            let norm_refs: Vec<&[f32]> = self.scratch.norm_buf[..batch].iter().map(|v| v.as_slice()).collect();
+            let mut logits = vec![vec![0.0f32; vocab_size]; batch];
+            let mut logit_refs: Vec<&mut [f32]> = logits.iter_mut().map(|v| v.as_mut_slice()).collect();
+            batched_matmul(&out_mat, &norm_refs, &mut logit_refs);
+            if final_cap > 0.0 {
+                for row in &mut logits {
+                    for v in row {
+                        *v = final_cap * (*v / final_cap).tanh();
+                    }
+                }
+            }
+            logits
+        } else {
+            rms_norm(&self.scratch.hidden[batch - 1], &self.output_norm, eps, &mut self.scratch.norm_buf[0]);
+            let mut logits = vec![0.0f32; vocab_size];
+            batched_matmul(
+                &out_mat,
+                &[self.scratch.norm_buf[0].as_slice()],
+                &mut [logits.as_mut_slice()],
+            );
+            if final_cap > 0.0 {
+                for v in &mut logits {
+                    *v = final_cap * (*v / final_cap).tanh();
+                }
+            }
+            vec![logits]
+        }
+    }
+
+    /// Greedy argmax variant of `forward_embeddings`.
+    pub fn forward_embeddings_argmax(
+        &mut self,
+        embs: &[f32],
+        start_pos: usize,
+        bidir_end: usize,
+        kv_cache: &mut KVCache,
+        return_all: bool,
+    ) -> Vec<u32> {
+        let batch = self.forward_hidden_embeddings(embs, start_pos, bidir_end, kv_cache);
+        let eps = self.config.rms_norm_eps;
+        let out_mat = self.output.as_matrix(self.gguf.raw_data());
+
+        if return_all {
+            for b in 0..batch {
+                rms_norm(&self.scratch.hidden[b], &self.output_norm, eps, &mut self.scratch.norm_buf[b]);
+            }
+            let norm_refs: Vec<&[f32]> = self.scratch.norm_buf[..batch].iter().map(|v| v.as_slice()).collect();
+            batched_matmul_argmax(&out_mat, &norm_refs)
+        } else {
+            rms_norm(&self.scratch.hidden[batch - 1], &self.output_norm, eps, &mut self.scratch.norm_buf[0]);
             batched_matmul_argmax(&out_mat, &[self.scratch.norm_buf[0].as_slice()])
         }
     }

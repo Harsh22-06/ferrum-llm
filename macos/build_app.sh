@@ -20,6 +20,7 @@ swiftc \
   -framework SwiftUI \
   -framework AppKit \
   -framework UniformTypeIdentifiers \
+  -framework Vision \
   "$ROOT_DIR"/macos/Sources/*.swift \
   -o "$MACOS_DIR/Ferrum"
 
@@ -122,7 +123,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleVersion</key>
   <string>${BUILD_NUM}</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.0</string>
+  <string>0.3.0</string>
   <key>CFBundleExecutable</key>
   <string>Ferrum</string>
   <key>CFBundlePackageType</key>

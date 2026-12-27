@@ -43,4 +43,6 @@ fn main() {
     println!("cargo:rustc-link-lib=static=ferrum_metal");
     println!("cargo:rustc-link-lib=framework=Metal");
     println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=ImageIO");
+    println!("cargo:rustc-link-lib=framework=CoreGraphics");
 }

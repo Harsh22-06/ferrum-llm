@@ -7,3 +7,4 @@ pub mod quant;
 pub mod sam;
 pub mod server;
 pub mod tokenizer;
+pub mod vision;
